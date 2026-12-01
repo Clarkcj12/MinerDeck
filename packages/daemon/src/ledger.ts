@@ -108,7 +108,7 @@ export class Ledger {
     http: HttpGet;
   }): Promise<PayoutRow[]> {
     const { pool, price, coin, wallet, currency, http } = opts;
-    let symbol: string | null = null;
+    let symbol: string | null;
     try {
       symbol = price.symbol(coin, currency);
     } catch {
