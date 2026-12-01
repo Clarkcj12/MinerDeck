@@ -1,0 +1,25 @@
+{
+  "name": "@minerdeck/daemon",
+  "version": "0.1.0-dev",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "minerdeck": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@minerdeck/adapters": "workspace:*",
+    "@minerdeck/core": "workspace:*"
+  }
+}

@@ -203,6 +203,15 @@ importers:
         specifier: ^4.6.7
         version: 4.6.7
 
+  packages/daemon:
+    dependencies:
+      '@minerdeck/adapters':
+        specifier: workspace:*
+        version: link:../adapters
+      '@minerdeck/core':
+        specifier: workspace:*
+        version: link:../core
+
 packages:
 
   '@cacheable/memory@2.2.0':

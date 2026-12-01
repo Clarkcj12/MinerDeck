@@ -1,0 +1,218 @@
+/**
+ * In-memory live state and the snapshot every UI/API consumer reads.
+ * Collectors write here; the server pushes snapshots to browsers on "change".
+ */
+import { EventEmitter } from "node:events";
+import {
+  heatCredit,
+  hoursToPayout,
+  machineEconomics,
+  type AccountStats,
+  type Config,
+  type GpuReading,
+  type MinerStats,
+  type NetworkStats,
+  type Quote,
+  type WorkerStats,
+} from "@minerdeck/core";
+
+export interface AgentReport {
+  name: string;
+  worker: string | null;
+  miner: MinerStats | null;
+  devFee: number;
+  gpus: GpuReading[];
+  profiles: Record<string, string>;
+  activeProfile: string | null;
+  busy: string | null;
+  seenAt: number;
+}
+
+export interface EventEntry {
+  at: number;
+  text: string;
+}
+
+export interface MachineView {
+  name: string;
+  worker: string | null;
+  source: "local" | "agent" | "pool";
+  miner: string | null;
+  hashrate: number;
+  watts: number | null;
+  tempC: number | null;
+  coinsPerDay: number;
+  revenuePerDay: number;
+  powerCostPerDay: number | null;
+  profitPerDay: number | null;
+  breakEven: number | null;
+}
+
+export class State extends EventEmitter {
+  local = {
+    miner: null as MinerStats | null,
+    devFee: 0,
+    gpus: [] as GpuReading[],
+    activeProfile: null as string | null,
+    updatedAt: 0,
+  };
+  pool = {
+    network: null as NetworkStats | null,
+    account: null as AccountStats | null,
+    workers: [] as WorkerStats[],
+    error: null as string | null,
+    updatedAt: 0,
+  };
+  price = { quote: null as Quote | null, live: false, error: null as string | null };
+  agents = new Map<string, AgentReport>();
+  history: Array<{ t: number; hashrate: number; watts: number | null }> = [];
+  events: EventEntry[] = [];
+  alerts: string[] = [];
+  busy: string | null = null;
+  userStopped = false;
+
+  constructor(public config: Config) {
+    super();
+    this.setMaxListeners(100);
+  }
+
+  changed(): void {
+    this.emit("change");
+  }
+
+  log(text: string): void {
+    this.events.unshift({ at: Date.now(), text });
+    this.events.length = Math.min(this.events.length, 200);
+    this.emit("event", text);
+    this.changed();
+  }
+
+  pushHistory(now = Date.now()): void {
+    const m = this.local.miner;
+    if (!m) return;
+    this.history.push({ t: now, hashrate: m.hashrate, watts: totalWatts(this.local.gpus) });
+    const cutoff = now - 3_600_000;
+    while (this.history.length && this.history[0]!.t < cutoff) this.history.shift();
+  }
+
+  /** Everything a dashboard needs, with money computed from live data. */
+  snapshot(now = new Date()) {
+    const c = this.config;
+    const net = this.pool.network;
+    const price = this.price.quote?.price ?? 0;
+    const rate = c.electricity.pricePerKwh;
+    const econ = (hashrate: number, watts: number | null, devFee: number) =>
+      net
+        ? machineEconomics({ hashrate, watts, devFee }, net, price, rate)
+        : { coinsPerDay: 0, revenuePerDay: 0, powerCostPerDay: null, profitPerDay: null, breakEven: null };
+
+    const machines: MachineView[] = [];
+    const covered = new Set<string>();
+    const localWorker = c.machine.profiles[this.local.activeProfile ?? ""]?.worker ?? null;
+    if (this.local.miner) {
+      const watts = totalWatts(this.local.gpus);
+      machines.push({
+        name: c.machine.name,
+        worker: localWorker,
+        source: "local",
+        miner: this.local.miner.miner,
+        hashrate: this.local.miner.hashrate,
+        watts,
+        tempC: maxTemp(this.local.gpus),
+        ...econ(this.local.miner.hashrate, watts, this.local.devFee),
+      });
+      if (localWorker) covered.add(localWorker);
+    }
+    for (const a of this.agents.values()) {
+      if (!a.miner || now.getTime() - a.seenAt > 30_000) continue;
+      const watts = totalWatts(a.gpus);
+      machines.push({
+        name: a.name,
+        worker: a.worker,
+        source: "agent",
+        miner: a.miner.miner,
+        hashrate: a.miner.hashrate,
+        watts,
+        tempC: maxTemp(a.gpus),
+        ...econ(a.miner.hashrate, watts, a.devFee),
+      });
+      if (a.worker) covered.add(a.worker);
+    }
+    // Pool workers with no local/agent data: pool-side hashrate, unknown power (never guessed).
+    for (const w of this.pool.workers) {
+      if (!w.online || covered.has(w.name)) continue;
+      machines.push({
+        name: w.name,
+        worker: w.name,
+        source: "pool",
+        miner: w.agent ?? null,
+        hashrate: w.hashrate30m,
+        watts: null,
+        tempC: null,
+        ...econ(w.hashrate30m, null, 0),
+      });
+    }
+
+    const coins = sum(machines.map((m) => m.coinsPerDay));
+    const revenue = sum(machines.map((m) => m.revenuePerDay));
+    const power = sum(machines.map((m) => m.powerCostPerDay ?? 0));
+    const heat = heatCredit(power, c.electricity.heating, now);
+    const acct = this.pool.account;
+    return {
+      at: now.getTime(),
+      coin: c.coin,
+      currency: c.currency,
+      pricePerKwh: rate,
+      price: this.price.quote,
+      priceLive: this.price.live,
+      priceError: this.price.error,
+      network: net,
+      account: acct,
+      poolError: this.pool.error,
+      workers: this.pool.workers,
+      local: { ...this.local, profiles: profileNames(c) },
+      machines,
+      totals: {
+        coinsPerDay: coins,
+        revenuePerDay: revenue,
+        powerCostPerDay: power,
+        heatCreditPerDay: heat,
+        profitPerDay: revenue - power + heat,
+        breakEven: coins > 0 ? power / coins : null,
+        hoursToPayout: acct
+          ? hoursToPayout(acct.confirmed + acct.unconfirmed, acct.payoutThreshold, coins)
+          : null,
+      },
+      agents: [...this.agents.values()].map((a) => ({
+        name: a.name,
+        online: now.getTime() - a.seenAt < 30_000,
+        profiles: a.profiles,
+        activeProfile: a.activeProfile,
+        busy: a.busy,
+      })),
+      history: this.history,
+      alerts: this.alerts,
+      events: this.events.slice(0, 30),
+      busy: this.busy,
+      userStopped: this.userStopped,
+    };
+  }
+}
+
+export type Snapshot = ReturnType<State["snapshot"]>;
+
+const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
+
+export function totalWatts(gpus: GpuReading[]): number | null {
+  const w = gpus.map((g) => g.watts).filter((x): x is number => x != null);
+  return w.length ? sum(w) : null;
+}
+
+function maxTemp(gpus: GpuReading[]): number | null {
+  const t = gpus.map((g) => g.tempC).filter((x): x is number => x != null);
+  return t.length ? Math.max(...t) : null;
+}
+
+function profileNames(c: Config): Record<string, string> {
+  return Object.fromEntries(Object.entries(c.machine.profiles).map(([k, p]) => [k, p.name]));
+}
