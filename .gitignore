@@ -1,0 +1,16 @@
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+coverage/
+.env
+.env.*
+# user data - never commit
+minerdeck.json
+secrets.json
+*.db
+*.db-*
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
