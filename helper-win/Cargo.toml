@@ -1,0 +1,16 @@
+[package]
+name = "minerdeck-ctrlc"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Send Ctrl+C to a console process on Windows so it can shut down cleanly"
+publish = false
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

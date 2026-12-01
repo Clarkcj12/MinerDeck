@@ -22,6 +22,12 @@ jobs:
         with:
           node-version-file: .node-version
           cache: pnpm
+      - name: Build Windows helper
+        if: runner.os == 'Windows'
+        working-directory: helper-win
+        run: |
+          cargo clippy --release -- -D warnings
+          cargo build --release
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm lint

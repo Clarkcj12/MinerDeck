@@ -99,11 +99,12 @@ export interface Quote {
 
 /** Clock settings a profile may apply (only on miners whose adapter supports them). */
 export interface ClockSettings {
-  coreLockMHz?: number;
-  coreOffsetMHz?: number;
-  memLockMHz?: number;
-  memOffsetMHz?: number;
-  powerLimitW?: number;
+  // `| undefined` matches what the zod config schema produces for optional fields.
+  coreLockMHz?: number | undefined;
+  coreOffsetMHz?: number | undefined;
+  memLockMHz?: number | undefined;
+  memOffsetMHz?: number | undefined;
+  powerLimitW?: number | undefined;
 }
 
 export interface PoolRef {
