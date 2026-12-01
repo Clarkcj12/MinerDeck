@@ -151,6 +151,7 @@ describe("kryptex", () => {
     const a = await kryptex.account("pearl", WALLET, http);
     expect(a.payoutThreshold).toBe(1);
     expect(a.maturationSec).toBe(19400); // 100 blocks before pending rewards confirm
+    expect(a.payoutRun).toEqual({ everyMinutes: 60, atMinute: 9 });
     expect(a.totalPaid).toBeGreaterThan(0);
   });
 

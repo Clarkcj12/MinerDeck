@@ -5,6 +5,7 @@ import {
   formatHashrate,
   heatCredit,
   estimatePayout,
+  nextPayoutRun,
   machineEconomics,
   monthProjectionKwh,
   powerCostPerDay,
@@ -92,32 +93,49 @@ describe("helpers", () => {
   describe("estimatePayout (pays on CONFIRMED balance only)", () => {
     const base = { threshold: 1, maturationSec: 19_400, coinsPerDay: 1.73 };
 
-    it("is ready once confirmed reaches the threshold, whatever is pending", () => {
-      expect(estimatePayout({ ...base, confirmed: 1.02, pending: 0.3 })).toEqual({
-        state: "ready",
-        hours: 0,
-      });
+    const now = new Date(Date.UTC(2026, 10, 30, 17, 20, 0));
+    const kryptex = { everyMinutes: 60, atMinute: 9 };
+
+    it("is ready once confirmed reaches the threshold, and pays at the next :09 run", () => {
+      const e = estimatePayout({ ...base, confirmed: 1.02, pending: 0.3, payoutRun: kryptex }, now);
+      expect(e.state).toBe("ready");
+      expect(e.confirmedInHours).toBe(0);
+      expect(e.payoutAt?.toISOString()).toBe("2026-11-30T18:09:00.000Z");
     });
 
     it("doesn't call it due when only confirmed + pending reaches the threshold (MineDash bug)", () => {
       // Real Kryptex balance 2026-11-30: 0.9107 confirmed + 0.2253 pending.
-      const e = estimatePayout({ ...base, confirmed: 0.9106566, pending: 0.2252629 });
+      const e = estimatePayout(
+        { ...base, confirmed: 0.9106566, pending: 0.2252629, payoutRun: kryptex },
+        now,
+      );
       expect(e.state).toBe("maturing");
-      // 0.0893 of 0.2253 pending must confirm: 39.7% of 5.39 h ≈ 2.14 h
-      expect(e.hours).toBeCloseTo(2.14, 2);
+      // 0.0893 of 0.2253 pending must confirm: 39.7% of 5.39 h ≈ 2.14 h → 19:28 → next run 20:09
+      expect(e.confirmedInHours).toBeCloseTo(2.14, 2);
+      expect(e.payoutAt?.toISOString()).toBe("2026-11-30T20:09:00.000Z");
     });
 
     it("adds mining time plus maturation when pending can't cover it", () => {
       const e = estimatePayout({ ...base, confirmed: 0.2, pending: 0.3 });
       expect(e.state).toBe("earning");
-      expect(e.hours).toBeCloseTo((0.5 / 1.73) * 24 + 19_400 / 3600, 6);
+      expect(e.confirmedInHours).toBeCloseTo((0.5 / 1.73) * 24 + 19_400 / 3600, 6);
+      expect(e.payoutAt).toBeInstanceOf(Date); // no schedule → exactly when confirmed
     });
 
     it("is unknown when nothing is mining and pending won't cover it", () => {
       expect(estimatePayout({ ...base, coinsPerDay: 0, confirmed: 0.2, pending: 0 })).toEqual({
         state: "unknown",
-        hours: null,
+        confirmedInHours: null,
+        payoutAt: null,
       });
+    });
+
+    it("finds the next payout run, including exactly on the minute", () => {
+      const at = (iso: string) => nextPayoutRun(new Date(iso), kryptex).toISOString();
+      expect(at("2026-11-30T17:08:30Z")).toBe("2026-11-30T17:09:00.000Z");
+      expect(at("2026-11-30T17:09:00Z")).toBe("2026-11-30T17:09:00.000Z");
+      expect(at("2026-11-30T17:09:01Z")).toBe("2026-11-30T18:09:00.000Z");
+      expect(at("2026-11-30T23:30:00Z")).toBe("2026-12-01T00:09:00.000Z");
     });
   });
 

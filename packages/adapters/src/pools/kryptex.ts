@@ -99,6 +99,9 @@ export const kryptex: PoolAdapter = {
       unconfirmed: bal.unconfirmed,
       payoutThreshold: bal.threshold,
       ...(bal.maturation_time ? { maturationSec: bal.maturation_time } : {}),
+      // Observed, not documented: Kryptex pays in an hourly batch at minute :09 (seen on every
+      // payout for several wallets, Nov 2026). Revisit if payouts start landing at other times.
+      payoutRun: { everyMinutes: 60, atMinute: 9 },
       ...(stats.reward.week !== undefined ? { rewardLast7d: stats.reward.week } : {}),
       totalPaid: stats.paid,
     };

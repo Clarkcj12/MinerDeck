@@ -182,14 +182,18 @@ export class State extends EventEmitter {
         // Pools pay on the CONFIRMED balance; pending rewards wait for their blocks to mature.
         // Pools that don't report a maturation time are treated as confirming instantly.
         payout: acct
-          ? estimatePayout({
-              confirmed: acct.confirmed,
-              pending: acct.unconfirmed,
-              threshold: acct.payoutThreshold,
-              maturationSec: acct.maturationSec ?? 0,
-              coinsPerDay: coins,
-            })
-          : { state: "unknown" as const, hours: null },
+          ? estimatePayout(
+              {
+                confirmed: acct.confirmed,
+                pending: acct.unconfirmed,
+                threshold: acct.payoutThreshold,
+                maturationSec: acct.maturationSec ?? 0,
+                coinsPerDay: coins,
+                payoutRun: acct.payoutRun,
+              },
+              now,
+            )
+          : { state: "unknown" as const, confirmedInHours: null, payoutAt: null },
       },
       agents: [...this.agents.values()].map((a) => ({
         name: a.name,

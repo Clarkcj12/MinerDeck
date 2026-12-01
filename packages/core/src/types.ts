@@ -57,6 +57,8 @@ export interface AccountStats {
   payoutThreshold: number;
   /** Seconds for pending rewards to mature into confirmed (e.g. 100 blocks × block time). */
   maturationSec?: number;
+  /** Payout batch schedule, if the pool pays in runs (e.g. hourly at :09). */
+  payoutRun?: { everyMinutes: number; atMinute: number };
   rewardLast7d?: number;
   totalPaid?: number;
 }

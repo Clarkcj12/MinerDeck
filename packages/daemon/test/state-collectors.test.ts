@@ -111,7 +111,7 @@ describe("collectors + snapshot", () => {
     expect(s.totals.heatCreditPerDay).toBeCloseTo(0.5888 * 0.4, 3);
     // 0.4 confirmed + 0.1 pending < 1 PRL: must mine 0.5 more, then wait 5.4 h for it to mature.
     expect(s.totals.payout.state).toBe("earning");
-    expect(s.totals.payout.hours).toBeGreaterThan(19_400 / 3600);
+    expect(s.totals.payout.confirmedInHours).toBeGreaterThan(19_400 / 3600);
   });
 
   it("records which profile is running and keeps an hour of history", async () => {

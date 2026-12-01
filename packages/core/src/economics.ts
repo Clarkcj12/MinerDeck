@@ -100,33 +100,62 @@ export interface PayoutEstimate {
    * unknown  — not enough data (e.g. nothing is mining)
    */
   state: "ready" | "maturing" | "earning" | "unknown";
-  hours: number | null;
+  /** Hours until the confirmed balance reaches the threshold (0 when ready). */
+  confirmedInHours: number | null;
+  /** When the payout is expected: the pool's next payout run after that, if it has a schedule. */
+  payoutAt: Date | null;
+}
+
+/** A pool's payout batch schedule, e.g. Kryptex: every 60 min at minute 9. */
+export interface PayoutRun {
+  everyMinutes: number;
+  atMinute: number;
+}
+
+/** First payout run at or after `from`. */
+export function nextPayoutRun(from: Date, run: PayoutRun): Date {
+  const minute = 60_000;
+  const t = Math.ceil(from.getTime() / minute) * minute; // runs are on whole minutes
+  const sinceAnchor = (t / minute - run.atMinute) % run.everyMinutes;
+  const wait =
+    sinceAnchor === 0 ? 0 : run.everyMinutes - ((sinceAnchor + run.everyMinutes) % run.everyMinutes);
+  return new Date(t + wait * minute);
 }
 
 /**
- * When the *confirmed* balance reaches the payout threshold. Pools pay on confirmed rewards only;
- * pending (unconfirmed) rewards wait for their blocks to mature (Kryptex Pearl: ~5.4 h).
+ * When the payout arrives. Pools pay on *confirmed* rewards only; pending (unconfirmed) rewards
+ * wait for their blocks to mature (Kryptex Pearl: ~5.4 h), and many pools then pay in batches
+ * (Kryptex: hourly at :09).
  *
  * Model: pending rewards were earned at an even rate over the last maturation window, so they
  * confirm oldest-first at `pending / maturationSec` per second. Newly mined coins confirm one
- * maturation period after they're earned.
+ * maturation period after they're earned. The result is rounded up to the next payout run.
  */
-export function estimatePayout(a: {
-  confirmed: number;
-  pending: number;
-  threshold: number;
-  maturationSec: number;
-  coinsPerDay: number;
-}): PayoutEstimate {
+export function estimatePayout(
+  a: {
+    confirmed: number;
+    pending: number;
+    threshold: number;
+    maturationSec: number;
+    coinsPerDay: number;
+    payoutRun?: PayoutRun | undefined;
+  },
+  now: Date = new Date(),
+): PayoutEstimate {
+  const at = (hours: number) => {
+    const confirmedAt = new Date(now.getTime() + hours * 3_600_000);
+    return a.payoutRun ? nextPayoutRun(confirmedAt, a.payoutRun) : confirmedAt;
+  };
   const need = a.threshold - a.confirmed;
-  if (need <= 0) return { state: "ready", hours: 0 };
+  if (need <= 0) return { state: "ready", confirmedInHours: 0, payoutAt: at(0) };
   const pending = Math.max(0, a.pending);
   if (pending >= need && pending > 0) {
-    return { state: "maturing", hours: (need * a.maturationSec) / pending / 3600 };
+    const h = (need * a.maturationSec) / pending / 3600;
+    return { state: "maturing", confirmedInHours: h, payoutAt: at(h) };
   }
-  if (a.coinsPerDay <= 0) return { state: "unknown", hours: null };
-  const stillToEarn = need - pending;
-  return { state: "earning", hours: ((stillToEarn / a.coinsPerDay) * 86_400 + a.maturationSec) / 3600 };
+  if (a.coinsPerDay <= 0) return { state: "unknown", confirmedInHours: null, payoutAt: null };
+  const h = (((need - pending) / a.coinsPerDay) * 86_400 + a.maturationSec) / 3600;
+  return { state: "earning", confirmedInHours: h, payoutAt: at(h) };
 }
 
 /** Projected kWh for the whole month: measured so far + current draw for the remaining time. */
