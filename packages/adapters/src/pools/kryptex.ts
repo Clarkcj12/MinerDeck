@@ -26,7 +26,12 @@ const PoolInfo = z.object({
   fee: z.number(),
   height: z.number().optional(),
 });
-const Balance = z.object({ confirmed: z.number(), unconfirmed: z.number(), threshold: z.number() });
+const Balance = z.object({
+  confirmed: z.number(),
+  unconfirmed: z.number(),
+  threshold: z.number(),
+  maturation_time: z.number().optional(),
+});
 const PayoutStats = z.object({ reward: z.object({ week: z.number() }).partial(), paid: z.number() });
 const Workers = z.object({
   results: z.array(
@@ -93,6 +98,7 @@ export const kryptex: PoolAdapter = {
       confirmed: bal.confirmed,
       unconfirmed: bal.unconfirmed,
       payoutThreshold: bal.threshold,
+      ...(bal.maturation_time ? { maturationSec: bal.maturation_time } : {}),
       ...(stats.reward.week !== undefined ? { rewardLast7d: stats.reward.week } : {}),
       totalPaid: stats.paid,
     };

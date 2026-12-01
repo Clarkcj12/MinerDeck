@@ -92,10 +92,41 @@ export function tuneScore(
   return hashrate * fiatPerHashDay - powerCostPerDay(watts, pricePerKwh);
 }
 
-/** Hours until the next payout, from pending balance and expected daily earnings. */
-export function hoursToPayout(balance: number, threshold: number, coinsPerDayTotal: number): number | null {
-  if (coinsPerDayTotal <= 0) return null;
-  return (Math.max(0, threshold - balance) / coinsPerDayTotal) * 24;
+export interface PayoutEstimate {
+  /**
+   * ready    — confirmed balance already reached the threshold; waiting for the pool's payout run
+   * maturing — pending rewards will cover the shortfall as their blocks confirm
+   * earning  — more has to be mined first, then it must mature too
+   * unknown  — not enough data (e.g. nothing is mining)
+   */
+  state: "ready" | "maturing" | "earning" | "unknown";
+  hours: number | null;
+}
+
+/**
+ * When the *confirmed* balance reaches the payout threshold. Pools pay on confirmed rewards only;
+ * pending (unconfirmed) rewards wait for their blocks to mature (Kryptex Pearl: ~5.4 h).
+ *
+ * Model: pending rewards were earned at an even rate over the last maturation window, so they
+ * confirm oldest-first at `pending / maturationSec` per second. Newly mined coins confirm one
+ * maturation period after they're earned.
+ */
+export function estimatePayout(a: {
+  confirmed: number;
+  pending: number;
+  threshold: number;
+  maturationSec: number;
+  coinsPerDay: number;
+}): PayoutEstimate {
+  const need = a.threshold - a.confirmed;
+  if (need <= 0) return { state: "ready", hours: 0 };
+  const pending = Math.max(0, a.pending);
+  if (pending >= need && pending > 0) {
+    return { state: "maturing", hours: (need * a.maturationSec) / pending / 3600 };
+  }
+  if (a.coinsPerDay <= 0) return { state: "unknown", hours: null };
+  const stillToEarn = need - pending;
+  return { state: "earning", hours: ((stillToEarn / a.coinsPerDay) * 86_400 + a.maturationSec) / 3600 };
 }
 
 /** Projected kWh for the whole month: measured so far + current draw for the remaining time. */

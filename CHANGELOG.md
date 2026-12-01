@@ -17,3 +17,6 @@ include upgrade steps (for example config migrations).
 - `@minerdeck/adapters`: KRig and BzMiner miners, Kryptex pool, Coinbase prices (REST and live
   WebSocket), nvidia-smi GPU sensor, ntfy notifications — tested against recorded real responses.
 - `docs/ADAPTERS.md`: how to write and test an adapter.
+- Payout ETA based on the **confirmed** balance: pending rewards are modelled as maturing
+  oldest-first over the pool's maturation time (Kryptex Pearl ≈ 5.4 h), instead of counting
+  pending as if it were already payable.

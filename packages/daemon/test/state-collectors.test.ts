@@ -25,7 +25,13 @@ const fakePool: PoolAdapter = {
   displayName: "Kryptex",
   coins: ["pearl"],
   network: async () => PEARL_NET,
-  account: async () => ({ coin: "pearl", confirmed: 0.4, unconfirmed: 0.1, payoutThreshold: 1 }),
+  account: async () => ({
+    coin: "pearl",
+    confirmed: 0.4,
+    unconfirmed: 0.1,
+    payoutThreshold: 1,
+    maturationSec: 19_400,
+  }),
   workers: async () => [
     {
       name: "rtx5070-krig",
@@ -103,7 +109,9 @@ describe("collectors + snapshot", () => {
     expect(laptop.powerCostPerDay).toBeNull(); // never guessed
     // November: 40% heat credit on known power cost only.
     expect(s.totals.heatCreditPerDay).toBeCloseTo(0.5888 * 0.4, 3);
-    expect(s.totals.hoursToPayout).toBeGreaterThan(0);
+    // 0.4 confirmed + 0.1 pending < 1 PRL: must mine 0.5 more, then wait 5.4 h for it to mature.
+    expect(s.totals.payout.state).toBe("earning");
+    expect(s.totals.payout.hours).toBeGreaterThan(19_400 / 3600);
   });
 
   it("records which profile is running and keeps an hour of history", async () => {

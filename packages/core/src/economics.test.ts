@@ -4,7 +4,7 @@ import {
   coinsPerDay,
   formatHashrate,
   heatCredit,
-  hoursToPayout,
+  estimatePayout,
   machineEconomics,
   monthProjectionKwh,
   powerCostPerDay,
@@ -89,10 +89,36 @@ describe("heatCredit", () => {
 });
 
 describe("helpers", () => {
-  it("estimates hours to the next payout", () => {
-    expect(hoursToPayout(0.5, 1, 2)).toBeCloseTo(6);
-    expect(hoursToPayout(1.2, 1, 2)).toBe(0);
-    expect(hoursToPayout(0, 1, 0)).toBeNull();
+  describe("estimatePayout (pays on CONFIRMED balance only)", () => {
+    const base = { threshold: 1, maturationSec: 19_400, coinsPerDay: 1.73 };
+
+    it("is ready once confirmed reaches the threshold, whatever is pending", () => {
+      expect(estimatePayout({ ...base, confirmed: 1.02, pending: 0.3 })).toEqual({
+        state: "ready",
+        hours: 0,
+      });
+    });
+
+    it("doesn't call it due when only confirmed + pending reaches the threshold (MineDash bug)", () => {
+      // Real Kryptex balance 2026-11-30: 0.9107 confirmed + 0.2253 pending.
+      const e = estimatePayout({ ...base, confirmed: 0.9106566, pending: 0.2252629 });
+      expect(e.state).toBe("maturing");
+      // 0.0893 of 0.2253 pending must confirm: 39.7% of 5.39 h ≈ 2.14 h
+      expect(e.hours).toBeCloseTo(2.14, 2);
+    });
+
+    it("adds mining time plus maturation when pending can't cover it", () => {
+      const e = estimatePayout({ ...base, confirmed: 0.2, pending: 0.3 });
+      expect(e.state).toBe("earning");
+      expect(e.hours).toBeCloseTo((0.5 / 1.73) * 24 + 19_400 / 3600, 6);
+    });
+
+    it("is unknown when nothing is mining and pending won't cover it", () => {
+      expect(estimatePayout({ ...base, coinsPerDay: 0, confirmed: 0.2, pending: 0 })).toEqual({
+        state: "unknown",
+        hours: null,
+      });
+    });
   });
 
   it("projects the month's kWh", () => {

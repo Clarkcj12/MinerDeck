@@ -5,7 +5,7 @@
 import { EventEmitter } from "node:events";
 import {
   heatCredit,
-  hoursToPayout,
+  estimatePayout,
   machineEconomics,
   type AccountStats,
   type Config,
@@ -179,9 +179,17 @@ export class State extends EventEmitter {
         heatCreditPerDay: heat,
         profitPerDay: revenue - power + heat,
         breakEven: coins > 0 ? power / coins : null,
-        hoursToPayout: acct
-          ? hoursToPayout(acct.confirmed + acct.unconfirmed, acct.payoutThreshold, coins)
-          : null,
+        // Pools pay on the CONFIRMED balance; pending rewards wait for their blocks to mature.
+        // Pools that don't report a maturation time are treated as confirming instantly.
+        payout: acct
+          ? estimatePayout({
+              confirmed: acct.confirmed,
+              pending: acct.unconfirmed,
+              threshold: acct.payoutThreshold,
+              maturationSec: acct.maturationSec ?? 0,
+              coinsPerDay: coins,
+            })
+          : { state: "unknown" as const, hours: null },
       },
       agents: [...this.agents.values()].map((a) => ({
         name: a.name,

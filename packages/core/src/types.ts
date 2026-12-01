@@ -55,6 +55,8 @@ export interface AccountStats {
   confirmed: number;
   unconfirmed: number;
   payoutThreshold: number;
+  /** Seconds for pending rewards to mature into confirmed (e.g. 100 blocks × block time). */
+  maturationSec?: number;
   rewardLast7d?: number;
   totalPaid?: number;
 }
