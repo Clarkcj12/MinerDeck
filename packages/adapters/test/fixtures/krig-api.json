@@ -1,0 +1,24 @@
+{
+  "miner_name": "krig-miner",
+  "miner_version": "1.8.2",
+  "devices": [
+    {
+      "type": "gpu",
+      "index": 0,
+      "name": "NVIDIA GeForce RTX 5070",
+      "name_short": "RTX 5070",
+      "pci_address": "01:00.0",
+      "algorithms": [
+        {
+          "name": "pearlhash",
+          "hashrate": 121015809051544.84,
+          "shares": {
+            "accepted": 31,
+            "stale": 0,
+            "rejected": 0
+          }
+        }
+      ]
+    }
+  ]
+}

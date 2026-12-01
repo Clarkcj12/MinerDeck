@@ -14,3 +14,6 @@ include upgrade steps (for example config migrations).
 - Project scaffold: pnpm workspace, TypeScript strict config, ESLint, Prettier, Vitest, CI.
 - `@minerdeck/core`: domain types, adapter interfaces, mining economics, config schema,
   coin ↔ exchange symbol map.
+- `@minerdeck/adapters`: KRig and BzMiner miners, Kryptex pool, Coinbase prices (REST and live
+  WebSocket), nvidia-smi GPU sensor, ntfy notifications — tested against recorded real responses.
+- `docs/ADAPTERS.md`: how to write and test an adapter.

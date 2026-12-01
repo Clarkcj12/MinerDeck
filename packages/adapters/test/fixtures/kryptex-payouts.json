@@ -1,0 +1,34 @@
+{
+ "count": 3,
+ "next": null,
+ "previous": null,
+ "results": [
+  {
+   "date": "1796040000",
+   "address": "prl1EXAMPLEWALLETxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "status": "FINISHED",
+   "amount": "1.012000000000000000",
+   "received": 1.012,
+   "fee": "0.000000430000000000",
+   "txid": "0000000000000000000000000000000000000000000000000000000000000001"
+  },
+  {
+   "date": "1795980000",
+   "address": "prl1EXAMPLEWALLETxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "status": "FINISHED",
+   "amount": "1.015000000000000000",
+   "received": 1.015,
+   "fee": "0.000000430000000000",
+   "txid": "0000000000000000000000000000000000000000000000000000000000000002"
+  },
+  {
+   "date": "1795920000",
+   "address": "prl1EXAMPLEWALLETxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "status": "FINISHED",
+   "amount": "1.018000000000000000",
+   "received": 1.018,
+   "fee": "0.000000430000000000",
+   "txid": "0000000000000000000000000000000000000000000000000000000000000003"
+  }
+ ]
+}
