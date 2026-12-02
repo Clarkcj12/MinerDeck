@@ -1,0 +1,1139 @@
+import { useEffect, useState, type FormEvent } from "react";
+
+interface ProfileCfg {
+  name: string;
+  miner: string;
+  exePath: string;
+  pool: { adapter: string; url: string };
+  worker: string;
+  apiPort: number;
+  clocks?: {
+    coreLockMHz?: number;
+    coreOffsetMHz?: number;
+    memLockMHz?: number;
+    memOffsetMHz?: number;
+    powerLimitW?: number;
+  };
+  extraArgs: string[];
+  logPath?: string;
+}
+
+interface AgentCfg {
+  name: string;
+  url: string;
+  certFingerprint?: string;
+}
+
+interface MinerDeckConfig {
+  version: 1;
+  currency: string;
+  coin: string;
+  wallet: string;
+  pool: { adapter: string };
+  price: { adapter: string; symbols?: Record<string, string> };
+  electricity: {
+    pricePerKwh: number;
+    heating?: { offsetFraction: number; months: number[] };
+  };
+  server: { port: number; remoteAccess: { enabled: boolean; allow: string[] } };
+  machine: {
+    name: string;
+    profiles: Record<string, ProfileCfg>;
+    autostartProfile?: string;
+    watchdog: {
+      enabled: boolean;
+      startupGraceSec: number;
+      noMinerSec: number;
+      zeroHashrateSec: number;
+      noShareMinutes: number;
+      maxRestartsPerHour: number;
+    };
+    thermalProtection: {
+      enabled: boolean;
+      criticalTempC: number;
+      durationSec: number;
+      fallbackProfile?: string;
+    };
+    breakevenAutostop: {
+      enabled: boolean;
+      minutes: number;
+      resumeMarginPct: number;
+      resumeMinutes: number;
+      includeHeating: boolean;
+    };
+  };
+  agents: AgentCfg[];
+  notifiers: Array<{ type: "ntfy"; server: string; topicSecret: string }>;
+  alerts: {
+    maxTempC: number;
+    hashrateDropPct: number;
+    workerOfflineMinutes: number;
+    priceMovePct: number;
+  };
+  autotune: { coreLockMHz: number[]; warmupSec: number; measureSec: number };
+}
+
+interface PairingStatus {
+  active: boolean;
+  paired: boolean;
+  name: string | null;
+  expiresAt: number | null;
+  commands: Array<{ label: string; command: string }>;
+  pairedUrl: string | null;
+}
+
+interface Props {
+  csrfToken: string;
+  onClose: () => void;
+  onSaved: () => void;
+}
+
+type Tab = "economics" | "guards" | "profiles" | "agents";
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function optInt(raw: string): number | undefined {
+  if (raw.trim() === "") return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.round(n) : undefined;
+}
+
+export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
+  const [tab, setTab] = useState<Tab>("economics");
+  const [cfg, setCfg] = useState<MinerDeckConfig | null>(null);
+  const [agentKeysPresent, setAgentKeysPresent] = useState<string[]>([]);
+  const [canPersist, setCanPersist] = useState(true);
+  const [newAgentKeys, setNewAgentKeys] = useState<Record<string, string>>({});
+  const [newProfKey, setNewProfKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [issues, setIssues] = useState<string[]>([]);
+  const [savedMsg, setSavedMsg] = useState("");
+  const [pairName, setPairName] = useState("laptop");
+  const [pairStatus, setPairStatus] = useState<PairingStatus | null>(null);
+  const [pairCmdIdx, setPairCmdIdx] = useState(0);
+  const [pairErr, setPairErr] = useState("");
+  const [copied, setCopied] = useState(false);
+
+  const loadConfig = () =>
+    fetch("/api/config")
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          d: {
+            config: MinerDeckConfig;
+            agentKeysPresent: string[];
+            canPersist: boolean;
+          } | null,
+        ) => {
+          if (!d) return;
+          setCfg(d.config);
+          setAgentKeysPresent(d.agentKeysPresent);
+          setCanPersist(d.canPersist);
+        },
+      )
+      .catch(() => setIssues(["Failed to load current config"]));
+
+  useEffect(() => {
+    void loadConfig();
+    void fetch("/api/pair/status")
+      .then((r) => (r.ok ? (r.json() as Promise<PairingStatus>) : null))
+      .then((st) => st && setPairStatus(st))
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!pairStatus?.active) return;
+    const id = window.setInterval(() => {
+      void fetch("/api/pair/status")
+        .then((r) => (r.ok ? (r.json() as Promise<PairingStatus>) : null))
+        .then((st) => {
+          if (!st) return;
+          setPairStatus(st);
+          if (st.paired) {
+            void loadConfig();
+            onSaved();
+          }
+        })
+        .catch(() => undefined);
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [pairStatus?.active, onSaved]);
+
+  const startPairing = async () => {
+    setPairErr("");
+    setCopied(false);
+    try {
+      const r = await fetch("/api/pair/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+        body: JSON.stringify({ name: pairName.trim() || "laptop" }),
+      });
+      const j = (await r.json()) as PairingStatus & { error?: string };
+      if (!r.ok) {
+        setPairErr(j.error ?? `Failed (${r.status})`);
+        return;
+      }
+      setPairCmdIdx(0);
+      setPairStatus(j);
+    } catch {
+      setPairErr("Could not start pairing");
+    }
+  };
+
+  const cancelPairing = async () => {
+    await fetch("/api/pair/cancel", {
+      method: "POST",
+      headers: { "X-CSRF-Token": csrfToken },
+    }).catch(() => undefined);
+    setPairStatus(null);
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!cfg) return;
+    setIssues([]);
+    setSavedMsg("");
+    setBusy(true);
+    try {
+      // Clean optional empty fields so strict Zod validation passes cleanly
+      const cleanedProfiles: Record<string, ProfileCfg> = {};
+      for (const [k, p] of Object.entries(cfg.machine.profiles)) {
+        const clocks = p.clocks
+          ? Object.fromEntries(Object.entries(p.clocks).filter(([, v]) => v !== undefined))
+          : undefined;
+        const copy: ProfileCfg = {
+          name: p.name,
+          miner: p.miner,
+          exePath: p.exePath,
+          pool: { adapter: p.pool.adapter, url: p.pool.url },
+          worker: p.worker,
+          apiPort: p.apiPort,
+          extraArgs: p.extraArgs,
+          ...(clocks && Object.keys(clocks).length > 0 ? { clocks } : {}),
+          ...(p.logPath?.trim() ? { logPath: p.logPath.trim() } : {}),
+        };
+        cleanedProfiles[k] = copy;
+      }
+
+      const cleanedAgents = cfg.agents.map((a) => ({
+        name: a.name.trim(),
+        url: a.url.trim(),
+        ...(a.certFingerprint?.trim() ? { certFingerprint: a.certFingerprint.trim() } : {}),
+      }));
+
+      const payload: MinerDeckConfig = {
+        ...cfg,
+        machine: {
+          ...cfg.machine,
+          profiles: cleanedProfiles,
+          ...(cfg.machine.autostartProfile ? { autostartProfile: cfg.machine.autostartProfile } : {}),
+          thermalProtection: {
+            enabled: cfg.machine.thermalProtection.enabled,
+            criticalTempC: cfg.machine.thermalProtection.criticalTempC,
+            durationSec: cfg.machine.thermalProtection.durationSec,
+            ...(cfg.machine.thermalProtection.fallbackProfile
+              ? { fallbackProfile: cfg.machine.thermalProtection.fallbackProfile }
+              : {}),
+          },
+        },
+        agents: cleanedAgents,
+      };
+      if (!cfg.machine.autostartProfile) delete payload.machine.autostartProfile;
+
+      const res = await fetch("/api/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+        body: JSON.stringify({ config: payload, agentKeys: newAgentKeys }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        config?: MinerDeckConfig;
+        agentKeysPresent?: string[];
+        issues?: string[];
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setIssues(data.issues ?? [data.error ?? `Save failed (${res.status})`]);
+        return;
+      }
+      if (data.config) setCfg(data.config);
+      if (data.agentKeysPresent) setAgentKeysPresent(data.agentKeysPresent);
+      setNewAgentKeys({});
+      setSavedMsg(canPersist ? "Saved & applied live." : "Applied live (demo mode — not persisted to disk).");
+      onSaved();
+    } catch {
+      setIssues(["Could not reach MinerDeck daemon"]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!cfg) {
+    return (
+      <div className="drawer-backdrop" onClick={onClose}>
+        <div className="drawer" onClick={(e) => e.stopPropagation()}>
+          <div className="drawer-head">
+            <h2>Settings</h2>
+            <button onClick={onClose}>✕</button>
+          </div>
+          <div className="small">Loading…</div>
+        </div>
+      </div>
+    );
+  }
+
+  const heat = cfg.electricity.heating;
+  const profileKeys = Object.keys(cfg.machine.profiles);
+
+  const toggleMonth = (mo: number) => {
+    const cur = heat?.months ?? [11, 12, 1, 2, 3];
+    const next = cur.includes(mo) ? cur.filter((x) => x !== mo) : [...cur, mo].sort((a, b) => a - b);
+    setCfg({
+      ...cfg,
+      electricity: {
+        ...cfg.electricity,
+        heating: { offsetFraction: heat?.offsetFraction ?? 0.38, months: next },
+      },
+    });
+  };
+
+  const updateProfile = (key: string, patch: Partial<ProfileCfg>) => {
+    setCfg({
+      ...cfg,
+      machine: {
+        ...cfg.machine,
+        profiles: {
+          ...cfg.machine.profiles,
+          [key]: { ...cfg.machine.profiles[key]!, ...patch },
+        },
+      },
+    });
+  };
+
+  const addProfile = () => {
+    const key = (newProfKey.trim() || `p${profileKeys.length + 1}`).replace(/[^A-Za-z0-9._-]/g, "");
+    if (!key || key in cfg.machine.profiles) return;
+    const first = cfg.machine.profiles[profileKeys[0] ?? ""];
+    setCfg({
+      ...cfg,
+      machine: {
+        ...cfg.machine,
+        profiles: {
+          ...cfg.machine.profiles,
+          [key]: {
+            name: key,
+            miner: first?.miner ?? "krig",
+            exePath: first?.exePath ?? "",
+            pool: {
+              adapter: cfg.pool.adapter,
+              url: first?.pool.url ?? "stratum+ssl://prl.kryptex.network:8048",
+            },
+            worker: first?.worker ?? cfg.machine.name,
+            apiPort: first?.apiPort ?? 12000,
+            extraArgs: [],
+          },
+        },
+      },
+    });
+    setNewProfKey("");
+  };
+
+  const deleteProfile = (key: string) => {
+    if (profileKeys.length <= 1) return;
+    const rest = { ...cfg.machine.profiles };
+    delete rest[key];
+    setCfg({
+      ...cfg,
+      machine: {
+        ...cfg.machine,
+        profiles: rest,
+        ...(cfg.machine.autostartProfile === key ? { autostartProfile: Object.keys(rest)[0] } : {}),
+      },
+    });
+  };
+
+  return (
+    <div className="drawer-backdrop" onClick={onClose}>
+      <form className="drawer" onClick={(e) => e.stopPropagation()} onSubmit={(e) => void save(e)}>
+        <div className="drawer-head">
+          <h2>Settings</h2>
+          <button type="button" onClick={onClose}>
+            ✕
+          </button>
+        </div>
+
+        <div className="btns" style={{ marginTop: 0 }}>
+          {(
+            [
+              ["economics", "Economics"],
+              ["guards", "Guards & Alerts"],
+              ["profiles", `Profiles (${profileKeys.length})`],
+              ["agents", `Agents (${cfg.agents.length})`],
+            ] as const
+          ).map(([id, lbl]) => (
+            <button key={id} type="button" className={tab === id ? "active" : ""} onClick={() => setTab(id)}>
+              {lbl}
+            </button>
+          ))}
+        </div>
+
+        <div className="drawer-body">
+          {tab === "economics" && (
+            <>
+              <div className="form-grid">
+                <label>
+                  <span className="label">Electricity ($/kWh)</span>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    max="5"
+                    value={cfg.electricity.pricePerKwh}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        electricity: { ...cfg.electricity, pricePerKwh: Number(e.target.value) || 0 },
+                      })
+                    }
+                  />
+                </label>
+                <label>
+                  <span className="label">Machine name</span>
+                  <input
+                    value={cfg.machine.name}
+                    onChange={(e) => setCfg({ ...cfg, machine: { ...cfg.machine, name: e.target.value } })}
+                  />
+                </label>
+              </div>
+
+              <label>
+                <span className="label">Wallet address</span>
+                <input value={cfg.wallet} onChange={(e) => setCfg({ ...cfg, wallet: e.target.value })} />
+              </label>
+
+              <div className="section-box">
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(heat && heat.offsetFraction > 0)}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setCfg({
+                          ...cfg,
+                          electricity: {
+                            ...cfg.electricity,
+                            heating: {
+                              offsetFraction: heat?.offsetFraction || 0.38,
+                              months: heat?.months ?? [11, 12, 1, 2, 3],
+                            },
+                          },
+                        });
+                      } else {
+                        const elec = { pricePerKwh: cfg.electricity.pricePerKwh };
+                        setCfg({ ...cfg, electricity: elec });
+                      }
+                    }}
+                  />
+                  <span>Winter heating offset (GPU heat replaces home heating)</span>
+                </label>
+
+                {heat && (
+                  <>
+                    <label style={{ marginTop: 8 }}>
+                      <span className="label">
+                        Offset fraction (0.3–0.4 heat pump · 1.0 electric resistance)
+                      </span>
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        max="1"
+                        value={heat.offsetFraction}
+                        onChange={(e) =>
+                          setCfg({
+                            ...cfg,
+                            electricity: {
+                              ...cfg.electricity,
+                              heating: { ...heat, offsetFraction: Number(e.target.value) || 0 },
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                    <div className="label" style={{ marginTop: 8 }}>
+                      Heating months
+                    </div>
+                    <div className="month-grid">
+                      {MONTHS.map((m, idx) => (
+                        <button
+                          key={m}
+                          type="button"
+                          className={heat.months.includes(idx + 1) ? "active" : ""}
+                          onClick={() => toggleMonth(idx + 1)}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            </>
+          )}
+
+          {tab === "guards" && (
+            <>
+              <div className="section-box">
+                <div className="label">Alerts</div>
+                <div className="form-grid" style={{ marginTop: 6 }}>
+                  <label>
+                    <span className="small">Max temp alert (°C)</span>
+                    <input
+                      type="number"
+                      value={cfg.alerts.maxTempC}
+                      onChange={(e) =>
+                        setCfg({ ...cfg, alerts: { ...cfg.alerts, maxTempC: Number(e.target.value) } })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span className="small">Hashrate drop (%)</span>
+                    <input
+                      type="number"
+                      value={cfg.alerts.hashrateDropPct}
+                      onChange={(e) =>
+                        setCfg({ ...cfg, alerts: { ...cfg.alerts, hashrateDropPct: Number(e.target.value) } })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span className="small">Worker offline (min)</span>
+                    <input
+                      type="number"
+                      value={cfg.alerts.workerOfflineMinutes}
+                      onChange={(e) =>
+                        setCfg({
+                          ...cfg,
+                          alerts: { ...cfg.alerts, workerOfflineMinutes: Number(e.target.value) },
+                        })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span className="small">Price move alert (%)</span>
+                    <input
+                      type="number"
+                      value={cfg.alerts.priceMovePct}
+                      onChange={(e) =>
+                        setCfg({ ...cfg, alerts: { ...cfg.alerts, priceMovePct: Number(e.target.value) } })
+                      }
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="section-box">
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={cfg.machine.watchdog.enabled}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        machine: {
+                          ...cfg.machine,
+                          watchdog: { ...cfg.machine.watchdog, enabled: e.target.checked },
+                        },
+                      })
+                    }
+                  />
+                  <span>Watchdog (auto-start &amp; restart stalled miners)</span>
+                </label>
+                <div className="form-grid" style={{ marginTop: 8 }}>
+                  <label>
+                    <span className="small">No-share timeout (min)</span>
+                    <input
+                      type="number"
+                      value={cfg.machine.watchdog.noShareMinutes}
+                      onChange={(e) =>
+                        setCfg({
+                          ...cfg,
+                          machine: {
+                            ...cfg.machine,
+                            watchdog: { ...cfg.machine.watchdog, noShareMinutes: Number(e.target.value) },
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span className="small">Max restarts / hour</span>
+                    <input
+                      type="number"
+                      value={cfg.machine.watchdog.maxRestartsPerHour}
+                      onChange={(e) =>
+                        setCfg({
+                          ...cfg,
+                          machine: {
+                            ...cfg.machine,
+                            watchdog: { ...cfg.machine.watchdog, maxRestartsPerHour: Number(e.target.value) },
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="section-box">
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={cfg.machine.thermalProtection.enabled}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        machine: {
+                          ...cfg.machine,
+                          thermalProtection: { ...cfg.machine.thermalProtection, enabled: e.target.checked },
+                        },
+                      })
+                    }
+                  />
+                  <span>Thermal protection (fallback profile or stop if critically hot)</span>
+                </label>
+                <div className="form-grid" style={{ marginTop: 8 }}>
+                  <label>
+                    <span className="small">Critical temp (°C)</span>
+                    <input
+                      type="number"
+                      value={cfg.machine.thermalProtection.criticalTempC}
+                      onChange={(e) =>
+                        setCfg({
+                          ...cfg,
+                          machine: {
+                            ...cfg.machine,
+                            thermalProtection: {
+                              ...cfg.machine.thermalProtection,
+                              criticalTempC: Number(e.target.value),
+                            },
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span className="small">Duration (sec)</span>
+                    <input
+                      type="number"
+                      value={cfg.machine.thermalProtection.durationSec}
+                      onChange={(e) =>
+                        setCfg({
+                          ...cfg,
+                          machine: {
+                            ...cfg.machine,
+                            thermalProtection: {
+                              ...cfg.machine.thermalProtection,
+                              durationSec: Number(e.target.value),
+                            },
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+                <label style={{ marginTop: 8 }}>
+                  <span className="small">Fallback profile (empty = stop miner)</span>
+                  <select
+                    value={cfg.machine.thermalProtection.fallbackProfile ?? ""}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        machine: {
+                          ...cfg.machine,
+                          thermalProtection: {
+                            ...cfg.machine.thermalProtection,
+                            ...(e.target.value ? { fallbackProfile: e.target.value } : {}),
+                          },
+                        },
+                      })
+                    }
+                  >
+                    <option value="">Stop miner</option>
+                    {profileKeys.map((k) => (
+                      <option key={k} value={k}>
+                        {cfg.machine.profiles[k]!.name} ({k})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="section-box">
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={cfg.machine.breakevenAutostop.enabled}
+                    onChange={(e) =>
+                      setCfg({
+                        ...cfg,
+                        machine: {
+                          ...cfg.machine,
+                          breakevenAutostop: { ...cfg.machine.breakevenAutostop, enabled: e.target.checked },
+                        },
+                      })
+                    }
+                  />
+                  <span>Break-even auto-pause &amp; hysteresis auto-resume</span>
+                </label>
+                <div className="form-grid" style={{ marginTop: 8 }}>
+                  <label>
+                    <span className="small">Pause after below (min)</span>
+                    <input
+                      type="number"
+                      value={cfg.machine.breakevenAutostop.minutes}
+                      onChange={(e) =>
+                        setCfg({
+                          ...cfg,
+                          machine: {
+                            ...cfg.machine,
+                            breakevenAutostop: {
+                              ...cfg.machine.breakevenAutostop,
+                              minutes: Number(e.target.value),
+                            },
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span className="small">Resume margin (% above)</span>
+                    <input
+                      type="number"
+                      step="any"
+                      value={cfg.machine.breakevenAutostop.resumeMarginPct}
+                      onChange={(e) =>
+                        setCfg({
+                          ...cfg,
+                          machine: {
+                            ...cfg.machine,
+                            breakevenAutostop: {
+                              ...cfg.machine.breakevenAutostop,
+                              resumeMarginPct: Number(e.target.value),
+                            },
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span className="small">Resume sustain (min)</span>
+                    <input
+                      type="number"
+                      value={cfg.machine.breakevenAutostop.resumeMinutes}
+                      onChange={(e) =>
+                        setCfg({
+                          ...cfg,
+                          machine: {
+                            ...cfg.machine,
+                            breakevenAutostop: {
+                              ...cfg.machine.breakevenAutostop,
+                              resumeMinutes: Number(e.target.value),
+                            },
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="check-row" style={{ alignSelf: "end", paddingBottom: 8 }}>
+                    <input
+                      type="checkbox"
+                      checked={cfg.machine.breakevenAutostop.includeHeating}
+                      onChange={(e) =>
+                        setCfg({
+                          ...cfg,
+                          machine: {
+                            ...cfg.machine,
+                            breakevenAutostop: {
+                              ...cfg.machine.breakevenAutostop,
+                              includeHeating: e.target.checked,
+                            },
+                          },
+                        })
+                      }
+                    />
+                    <span className="small">Include heating offset</span>
+                  </label>
+                </div>
+              </div>
+            </>
+          )}
+
+          {tab === "profiles" && (
+            <>
+              <label>
+                <span className="label">Autostart profile</span>
+                <select
+                  value={cfg.machine.autostartProfile ?? ""}
+                  onChange={(e) =>
+                    setCfg({
+                      ...cfg,
+                      machine: {
+                        ...cfg.machine,
+                        ...(e.target.value ? { autostartProfile: e.target.value } : {}),
+                      },
+                    })
+                  }
+                >
+                  <option value="">None</option>
+                  {profileKeys.map((k) => (
+                    <option key={k} value={k}>
+                      {cfg.machine.profiles[k]!.name} ({k})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {Object.entries(cfg.machine.profiles).map(([key, p]) => (
+                <div key={key} className="section-box">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <b>
+                      {p.name} <span className="small">({key})</span>
+                    </b>
+                    {profileKeys.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => deleteProfile(key)}
+                        style={{ padding: "3px 8px", fontSize: 12 }}
+                      >
+                        Delete
+                      </button>
+                    )}
+                  </div>
+                  <div className="form-grid" style={{ marginTop: 8 }}>
+                    <label>
+                      <span className="small">Label</span>
+                      <input value={p.name} onChange={(e) => updateProfile(key, { name: e.target.value })} />
+                    </label>
+                    <label>
+                      <span className="small">Adapter</span>
+                      <select value={p.miner} onChange={(e) => updateProfile(key, { miner: e.target.value })}>
+                        <option value="krig">krig</option>
+                        <option value="bzminer">bzminer</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span className="small">Worker</span>
+                      <input
+                        value={p.worker}
+                        onChange={(e) => updateProfile(key, { worker: e.target.value })}
+                      />
+                    </label>
+                    <label>
+                      <span className="small">API port</span>
+                      <input
+                        type="number"
+                        value={p.apiPort}
+                        onChange={(e) => updateProfile(key, { apiPort: Number(e.target.value) || 12000 })}
+                      />
+                    </label>
+                  </div>
+                  <label style={{ marginTop: 6 }}>
+                    <span className="small">Executable path</span>
+                    <input
+                      value={p.exePath}
+                      onChange={(e) => updateProfile(key, { exePath: e.target.value })}
+                    />
+                  </label>
+                  <label style={{ marginTop: 6 }}>
+                    <span className="small">Pool stratum URL</span>
+                    <input
+                      value={p.pool.url}
+                      onChange={(e) => updateProfile(key, { pool: { ...p.pool, url: e.target.value } })}
+                    />
+                  </label>
+                  {p.miner === "bzminer" && (
+                    <label style={{ marginTop: 6 }}>
+                      <span className="small">BzMiner log path</span>
+                      <input
+                        value={p.logPath ?? ""}
+                        onChange={(e) => updateProfile(key, { logPath: e.target.value })}
+                      />
+                    </label>
+                  )}
+                  <div className="form-grid" style={{ marginTop: 6 }}>
+                    <label>
+                      <span className="small">Core lock (MHz)</span>
+                      <input
+                        type="number"
+                        placeholder="stock"
+                        value={p.clocks?.coreLockMHz ?? ""}
+                        onChange={(e) => {
+                          const v = optInt(e.target.value);
+                          const c = { ...p.clocks };
+                          if (v === undefined) delete c.coreLockMHz;
+                          else c.coreLockMHz = v;
+                          updateProfile(key, { clocks: c });
+                        }}
+                      />
+                    </label>
+                    <label>
+                      <span className="small">Core offset (MHz)</span>
+                      <input
+                        type="number"
+                        placeholder="none"
+                        value={p.clocks?.coreOffsetMHz ?? ""}
+                        onChange={(e) => {
+                          const v = optInt(e.target.value);
+                          const c = { ...p.clocks };
+                          if (v === undefined) delete c.coreOffsetMHz;
+                          else c.coreOffsetMHz = v;
+                          updateProfile(key, { clocks: c });
+                        }}
+                      />
+                    </label>
+                    <label>
+                      <span className="small">Mem lock (MHz)</span>
+                      <input
+                        type="number"
+                        placeholder="stock"
+                        value={p.clocks?.memLockMHz ?? ""}
+                        onChange={(e) => {
+                          const v = optInt(e.target.value);
+                          const c = { ...p.clocks };
+                          if (v === undefined) delete c.memLockMHz;
+                          else c.memLockMHz = v;
+                          updateProfile(key, { clocks: c });
+                        }}
+                      />
+                    </label>
+                    <label>
+                      <span className="small">Power limit (W)</span>
+                      <input
+                        type="number"
+                        placeholder="stock"
+                        value={p.clocks?.powerLimitW ?? ""}
+                        onChange={(e) => {
+                          const v = optInt(e.target.value);
+                          const c = { ...p.clocks };
+                          if (v === undefined) delete c.powerLimitW;
+                          else c.powerLimitW = v;
+                          updateProfile(key, { clocks: c });
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+              ))}
+
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  placeholder="New profile id (e.g. stock)"
+                  value={newProfKey}
+                  onChange={(e) => setNewProfKey(e.target.value)}
+                />
+                <button type="button" onClick={addProfile} style={{ whiteSpace: "nowrap" }}>
+                  + Add profile
+                </button>
+              </div>
+            </>
+          )}
+
+          {tab === "agents" && (
+            <>
+              <div className="section-box">
+                <div className="label">1-Command Rig Pairing (easiest)</div>
+                <div className="small" style={{ marginTop: 4 }}>
+                  Starts a temporary 10-minute pairing link on your local network. Paste one PowerShell line
+                  on your laptop to download the agent, configure TLS + firewall, and register automatically.
+                </div>
+
+                {pairStatus?.active && pairStatus.commands.length > 0 ? (
+                  <div style={{ marginTop: 10 }}>
+                    {pairStatus.commands.length > 1 && (
+                      <div className="btns" style={{ marginTop: 0, marginBottom: 6 }}>
+                        {pairStatus.commands.map((c, idx) => (
+                          <button
+                            key={c.label}
+                            type="button"
+                            className={pairCmdIdx === idx ? "active" : ""}
+                            style={{ padding: "4px 8px", fontSize: 12 }}
+                            onClick={() => setPairCmdIdx(idx)}
+                          >
+                            {c.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="topic-box" style={{ fontSize: 12 }}>
+                      {pairStatus.commands[pairCmdIdx]?.command ?? pairStatus.commands[0]!.command}
+                    </div>
+                    <div className="small" style={{ marginTop: 6 }}>
+                      Run in an <b>Administrator PowerShell</b> on <b>{pairStatus.name}</b> — waiting for it
+                      to check in…
+                    </div>
+                    <div className="btns">
+                      <button
+                        type="button"
+                        className="active"
+                        onClick={() => {
+                          const cmd =
+                            pairStatus.commands[pairCmdIdx]?.command ?? pairStatus.commands[0]!.command;
+                          void navigator.clipboard?.writeText(cmd);
+                          setCopied(true);
+                          window.setTimeout(() => setCopied(false), 2000);
+                        }}
+                      >
+                        {copied ? "Copied!" : "Copy PowerShell command"}
+                      </button>
+                      <button type="button" onClick={() => void cancelPairing()}>
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                    <input
+                      value={pairName}
+                      onChange={(e) => setPairName(e.target.value)}
+                      placeholder="Rig name (e.g. laptop)"
+                    />
+                    <button
+                      type="button"
+                      className="active"
+                      style={{ whiteSpace: "nowrap" }}
+                      onClick={() => void startPairing()}
+                    >
+                      + Pair new rig
+                    </button>
+                  </div>
+                )}
+
+                {pairStatus?.paired && (
+                  <div className="good small" style={{ marginTop: 8 }}>
+                    ✓ Paired <b>{pairStatus.name}</b> ({pairStatus.pairedUrl}) — polling live!
+                  </div>
+                )}
+                {pairErr && (
+                  <div className="bad small" style={{ marginTop: 6 }}>
+                    {pairErr}
+                  </div>
+                )}
+              </div>
+
+              <div className="label" style={{ marginTop: 4 }}>
+                Paired agents ({cfg.agents.length})
+              </div>
+
+              {cfg.agents.map((ag, idx) => {
+                const hasKey = agentKeysPresent.includes(ag.name);
+                return (
+                  <div key={idx} className="section-box">
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <b>
+                        {ag.name || "New agent"} {hasKey && <span className="good small">● key saved</span>}
+                      </b>
+                      <button
+                        type="button"
+                        onClick={() => setCfg({ ...cfg, agents: cfg.agents.filter((_, i) => i !== idx) })}
+                        style={{ padding: "3px 8px", fontSize: 12 }}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                    <div className="form-grid" style={{ marginTop: 6 }}>
+                      <label>
+                        <span className="small">Agent name</span>
+                        <input
+                          value={ag.name}
+                          placeholder="laptop"
+                          onChange={(e) => {
+                            const next = [...cfg.agents];
+                            next[idx] = { ...ag, name: e.target.value };
+                            setCfg({ ...cfg, agents: next });
+                          }}
+                        />
+                      </label>
+                      <label>
+                        <span className="small">HTTPS URL</span>
+                        <input
+                          value={ag.url}
+                          placeholder="https://rig2:8421"
+                          onChange={(e) => {
+                            const next = [...cfg.agents];
+                            next[idx] = { ...ag, url: e.target.value };
+                            setCfg({ ...cfg, agents: next });
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <label style={{ marginTop: 6 }}>
+                      <span className="small">Certificate SHA-256 fingerprint</span>
+                      <input
+                        value={ag.certFingerprint ?? ""}
+                        placeholder="AA:BB:CC:..."
+                        onChange={(e) => {
+                          const next = [...cfg.agents];
+                          next[idx] = { ...ag, certFingerprint: e.target.value };
+                          setCfg({ ...cfg, agents: next });
+                        }}
+                      />
+                    </label>
+                    <label style={{ marginTop: 6 }}>
+                      <span className="small">
+                        Agent key {hasKey ? "(leave blank to keep saved key)" : "(saved to secrets.json)"}
+                      </span>
+                      <input
+                        type="password"
+                        value={newAgentKeys[ag.name] ?? ""}
+                        placeholder={hasKey ? "••••••••" : "Paste agentKey from remote secrets.json"}
+                        onChange={(e) => setNewAgentKeys({ ...newAgentKeys, [ag.name]: e.target.value })}
+                      />
+                    </label>
+                  </div>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() =>
+                  setCfg({
+                    ...cfg,
+                    agents: [...cfg.agents, { name: "laptop", url: "https://laptop:8421" }],
+                  })
+                }
+              >
+                + Add remote agent
+              </button>
+            </>
+          )}
+        </div>
+
+        {issues.length > 0 && (
+          <div className="bad small">
+            {issues.map((msg, i) => (
+              <div key={i}>• {msg}</div>
+            ))}
+          </div>
+        )}
+        {savedMsg && <div className="good small">{savedMsg}</div>}
+
+        <div className="drawer-foot">
+          <button type="button" onClick={onClose}>
+            Close
+          </button>
+          <button type="submit" className="active" disabled={busy}>
+            {busy ? "Saving…" : "Save & apply"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

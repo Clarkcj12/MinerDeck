@@ -95,14 +95,24 @@ describe("ProcessManager", () => {
     expect(pm.control({ start: "nope" }, "local")).toMatch(/no profile/);
   });
 
-  it("pauses the watchdog when the user presses Stop, but not when the watchdog acts", () => {
+  it("pauses the watchdog when the user presses Stop, clears activeProfile, and supports timed pause", async () => {
     const state = new State(testConfig());
+    state.local.activeProfile = "tuned";
     const pm = new ProcessManager({ state, ops: fakeOps().ops, miners: { krig }, sleep: instant });
     pm.control("stop", "remote");
     expect(state.userStopped).toBe(true);
-    state.busy = null;
+    await settle();
+    await settle();
+    expect(state.local.activeProfile).toBeNull();
     pm.control({ start: "tuned" }, "watchdog");
     expect(state.userStopped).toBe(true); // watchdog never un-pauses itself
+    await settle();
+    await settle();
+    expect(pm.control({ pauseMinutes: 60 }, "local")).toBe("pausing for 60 min");
+    expect(state.pausedUntil).not.toBeNull();
+    expect(state.userStopped).toBe(false);
+    await settle();
+    await settle();
   });
 });
 
@@ -169,6 +179,67 @@ describe("Watchdog", () => {
     }
     expect(restart).toHaveBeenCalledTimes(4);
     expect(notify).toHaveBeenCalledWith("Miner keeps failing", expect.any(String), 5);
+  });
+
+  it("auto-resumes after timed pause and stops on sustained critical GPU temperature", () => {
+    const state = new State(testConfig());
+    const restart = vi.fn();
+    const stop = vi.fn();
+    const notify = vi.fn();
+    const w = new Watchdog({ state, restart, stop, notify, tuning: () => false, startedAt: 0 });
+    state.pausedUntil = T + 60_000;
+    state.resumeProfile = "tuned";
+    w.tick(T);
+    expect(restart).not.toHaveBeenCalled();
+    w.tick(T + 61_000);
+    expect(restart).toHaveBeenCalledWith("tuned", "pause ended");
+    expect(state.pausedUntil).toBeNull();
+
+    // Thermal protection
+    state.local.miner = { miner: "krig", hashrate: 120 * TH, accepted: 5, rejected: 0, stale: 0 };
+    state.local.gpus = [{ index: 0, name: "GPU", watts: 180, tempC: 88 }];
+    w.tick(T + 100_000);
+    expect(stop).not.toHaveBeenCalled();
+    w.tick(T + 225_000);
+    expect(stop).toHaveBeenCalledWith(expect.stringMatching(/thermal/), "thermal");
+    expect(state.autoStopped).toBe(true);
+    expect(notify).toHaveBeenCalledWith("Thermal shutdown", expect.any(String), 5);
+  });
+
+  it("auto-pauses below break-even and auto-resumes with hysteresis when price recovers", () => {
+    const cfg = testConfig();
+    cfg.machine.breakevenAutostop = {
+      enabled: true,
+      minutes: 60,
+      resumeMarginPct: 5,
+      resumeMinutes: 30,
+      includeHeating: false,
+    };
+    const state = new State(cfg);
+    state.pool.network = PEARL_NET;
+    state.local.activeProfile = "tuned";
+    state.local.miner = { miner: "krig", hashrate: 100 * TH, accepted: 5, rejected: 0, stale: 0 };
+    state.local.gpus = [{ index: 0, name: "GPU", watts: 200, tempC: 60 }];
+    const restart = vi.fn();
+    const stop = vi.fn();
+    const w = new Watchdog({ state, restart, stop, tuning: () => false, startedAt: 0 });
+
+    // Price very low -> below break-even
+    state.price.quote = { symbol: "PEARL-USD", price: 0.05, at: new Date(T), source: "test" };
+    w.tick(T);
+    w.tick(T + 61 * 60_000);
+    expect(stop).toHaveBeenCalledWith("below break-even", "breakeven");
+    expect(state.autoStopped).toBe(true);
+
+    // Price recovers well above break-even -> resumes after 30 min
+    state.local.miner = null;
+    state.local.activeProfile = null;
+    state.price.quote = { symbol: "PEARL-USD", price: 5.0, at: new Date(T + 70 * 60_000), source: "test" };
+    w.tick(T + 70 * 60_000);
+    expect(restart).not.toHaveBeenCalled();
+    w.tick(T + 101 * 60_000);
+    expect(restart).toHaveBeenCalledWith("tuned", "break-even recovered");
+    expect(state.autoStopped).toBe(false);
   });
 });
 

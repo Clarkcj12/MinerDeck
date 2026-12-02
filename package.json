@@ -14,10 +14,12 @@
     "dev": "pnpm --filter @minerdeck/daemon dev",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc -b && tsc -p tsconfig.tests.json",
+    "typecheck": "tsc -b && tsc -p tsconfig.tests.json && tsc --noEmit -p packages/web/tsconfig.json",
     "lint": "eslint .",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "schema": "node scripts/generate-schema.mjs",
+    "package:release": "node scripts/package-release.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

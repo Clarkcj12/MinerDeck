@@ -40,6 +40,25 @@ export const ProfileSchema = z
   })
   .strict();
 
+export const ThermalProtectionSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    criticalTempC: z.number().min(50).max(115).default(85),
+    durationSec: z.number().int().min(15).default(120),
+    fallbackProfile: z.string().optional(),
+  })
+  .strict();
+
+export const BreakevenAutostopSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    minutes: z.number().int().min(5).default(60),
+    resumeMarginPct: z.number().min(0).max(100).default(5),
+    resumeMinutes: z.number().int().min(5).default(30),
+    includeHeating: z.boolean().default(true),
+  })
+  .strict();
+
 export const WatchdogSchema = z
   .object({
     enabled: z.boolean().default(true),
@@ -103,6 +122,8 @@ export const ConfigSchema = z
         profiles: z.record(z.string(), ProfileSchema),
         autostartProfile: z.string().optional(),
         watchdog: WatchdogSchema.default(WatchdogSchema.parse({})),
+        thermalProtection: ThermalProtectionSchema.default(ThermalProtectionSchema.parse({})),
+        breakevenAutostop: BreakevenAutostopSchema.default(BreakevenAutostopSchema.parse({})),
       })
       .strict(),
     /** Other rigs running `minerdeck agent`. Keys live in secrets.json under agents.<name>. */
@@ -166,11 +187,21 @@ export const ConfigSchema = z
         message: `no profile named "${c.machine.autostartProfile}"`,
       });
     }
+    const fb = c.machine.thermalProtection.fallbackProfile;
+    if (fb && !(fb in c.machine.profiles)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["machine", "thermalProtection", "fallbackProfile"],
+        message: `no profile named "${fb}"`,
+      });
+    }
   });
 
 export type Config = z.infer<typeof ConfigSchema>;
 export type Profile = z.infer<typeof ProfileSchema>;
 export type WatchdogConfig = z.infer<typeof WatchdogSchema>;
+export type ThermalProtectionConfig = z.infer<typeof ThermalProtectionSchema>;
+export type BreakevenAutostopConfig = z.infer<typeof BreakevenAutostopSchema>;
 
 export class ConfigError extends Error {
   constructor(public readonly issues: string[]) {

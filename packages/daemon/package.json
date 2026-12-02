@@ -16,7 +16,8 @@
     }
   },
   "scripts": {
-    "build": "tsc -b"
+    "build": "tsc -b",
+    "dev": "node dist/cli.js --demo"
   },
   "dependencies": {
     "@minerdeck/adapters": "workspace:*",

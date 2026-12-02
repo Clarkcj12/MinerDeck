@@ -10,7 +10,7 @@ import { parseHashrate } from "../util.js";
 /** "2026-11-30 04:53:37.548 INFO: pearl hashrate 121.01th  shares=117" */
 const RATE = /(\w+) hashrate ([0-9.]+)\s*([kmgtpe]?h)\b\s+shares=(\d+)/gi;
 /** "|  1:0 |  i0 | 1m09s | 117/0/0 | ..." or "| smry | ..." — accepted/rejected/pending */
-const ROW = /^\|\s*(smry|\d+:\d+)\s*\|[^|]*\|[^|]*\|\s*(\d+)\/(\d+)\/(\d+)\s*\|/gm;
+const ROW = /^\|\s*>?(smry|\d+:\d+)\s*\|[^|]*\|[^|]*\|\s*(\d+)\/(\d+)\/(\d+)\s*\|/gm;
 /** "| >1:0 | GeForce RTX 5070 | free | total | core | mem | fan | 179.5w | 62C core, ..." */
 const DEVICE = /^\|\s*>?(\d+):(\d+)\s*\|\s*([^|]+?)\s*\|(?:[^|]*\|){5}\s*([0-9.]+)w\s*\|\s*(\d+)C/gm;
 
@@ -23,10 +23,12 @@ export function parseBzminerLog(text: string) {
   if (!last) return null;
   const rows = [...text.matchAll(ROW)];
   const summary = rows.filter((r) => r[1] === "smry").at(-1) ?? rows.at(-1);
-  const gpus = new Map<number, GpuReading>();
+  const gpus = new Map<string, GpuReading>();
   for (const m of text.matchAll(DEVICE)) {
-    const index = Number(m[2]);
-    gpus.set(index, { index, name: m[3]!, watts: Number(m[4]), tempC: Number(m[5]), vendor: "unknown" });
+    const pci = `${m[1]}:${m[2]}`;
+    const existing = gpus.get(pci);
+    const index = existing ? existing.index : gpus.size;
+    gpus.set(pci, { index, name: m[3]!, watts: Number(m[4]), tempC: Number(m[5]), vendor: "unknown" });
   }
   return {
     hashrate: parseHashrate(last[2]!, last[3]!),
@@ -50,9 +52,9 @@ export const bzminer: MinerAdapter = {
     const args = ["-a", algo, "-p", p.pool.url, "-w", `${p.wallet}/${p.worker}`, "--pass", "x", "-o", "log"];
     const c = p.clocks ?? {};
     if (c.coreLockMHz) args.push("--oc-lock-core-clock", String(c.coreLockMHz));
-    if (c.coreOffsetMHz) args.push("--oc-core-clock-offset", String(c.coreOffsetMHz));
+    if (c.coreOffsetMHz !== undefined) args.push("--oc-core-clock-offset", String(c.coreOffsetMHz));
     if (c.memLockMHz) args.push("--oc-lock-memory-clock", String(c.memLockMHz));
-    if (c.memOffsetMHz) args.push("--oc-memory-clock-offset", String(c.memOffsetMHz));
+    if (c.memOffsetMHz !== undefined) args.push("--oc-memory-clock-offset", String(c.memOffsetMHz));
     if (c.powerLimitW) args.push("--oc-power-limit", String(c.powerLimitW));
     args.push(...(p.extraArgs ?? []));
     return { exe: p.exePath, args, cwd: path.dirname(p.exePath) };

@@ -11,12 +11,15 @@ include upgrade steps (for example config migrations).
 
 ### Added
 
-- Project scaffold: pnpm workspace, TypeScript strict config, ESLint, Prettier, Vitest, CI.
-- `@minerdeck/core`: domain types, adapter interfaces, mining economics, config schema,
-  coin ↔ exchange symbol map.
-- `@minerdeck/adapters`: KRig and BzMiner miners, Kryptex pool, Coinbase prices (REST and live
-  WebSocket), nvidia-smi GPU sensor, ntfy notifications — tested against recorded real responses.
+- Project scaffold: pnpm workspace, TypeScript strict config, ESLint, Prettier, Vitest, CI, and release workflow (`SHA256SUMS.txt` archives for Windows & Linux).
+- `@minerdeck/core`: domain types, adapter interfaces, mining economics, Zod config schema (`minerdeck.schema.json` generator), thermal & break-even guard schemas, and explicit coin ↔ exchange symbol map.
+- `@minerdeck/adapters`: KRig and BzMiner miners, Kryptex pool (with early-stop payout pagination), Coinbase prices (REST and live WebSocket), `nvidia-smi` GPU sensor, and `ntfy` notifications — tested against recorded real responses.
+- `@minerdeck/daemon`:
+  - Pure-Node HTTP + SSE dashboard server with localhost CSRF/Origin/Host protection and opt-in remote access (CIDR allowlist, scrypt password hashing, `HttpOnly; SameSite=Strict` sessions, login rate limiting).
+  - Pure-Node self-signed ECDSA P-256 certificate generator and SHA-256 fingerprint-pinned HTTPS agent server & poller.
+  - Persistent SQLite ledger (`node:sqlite`, WAL mode) with duration-weighted charts, 90-day hourly sample rollup, missing-price backfill, Realized Net P&L (with winter heating credit), overlapping-window pool check, audit trail, tax CSV export, and `importMinedash()` migration.
+  - Process manager, Watchdog with timed Pause/Resume, thermal protection fallback/shutdown, break-even auto-stop with hysteresis auto-resume, and heating-aware profit Autotune.
+  - Zero-hardware `--demo` mode, first-run localhost Setup Server, and CLI (`minerdeck`, `agent`, `set-password`, `import-minedash`, `schema`).
+- `@minerdeck/web`: React 19 + Vite live dashboard UI with high-DPI Canvas charts (shared-Y history, gap breaking, hover tooltips), first-run Setup Wizard, remote Login view, Pause/Auto-tune/Agent controls, Audit Log, and Ledger.
+- `helper-win`: zero-dependency Rust Windows helper (`minerdeck-ctrlc`) supporting `launch`, graceful `stop`, and fast Win32 `list` via `CreateToolhelp32Snapshot`.
 - `docs/ADAPTERS.md`: how to write and test an adapter.
-- Payout ETA based on the **confirmed** balance: pending rewards are modelled as maturing
-  oldest-first over the pool's maturation time (Kryptex Pearl ≈ 5.4 h), instead of counting
-  pending as if it were already payable.

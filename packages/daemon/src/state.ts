@@ -25,6 +25,9 @@ export interface AgentReport {
   profiles: Record<string, string>;
   activeProfile: string | null;
   busy: string | null;
+  pausedUntil?: number | null;
+  autoStopped?: boolean;
+  autoStopReason?: string | null;
   seenAt: number;
 }
 
@@ -70,6 +73,11 @@ export class State extends EventEmitter {
   alerts: string[] = [];
   busy: string | null = null;
   userStopped = false;
+  autoStopped = false;
+  autoStopReason: string | null = null;
+  pausedUntil: number | null = null;
+  pauseReason: string | null = null;
+  resumeProfile: string | null = null;
 
   constructor(public config: Config) {
     super();
@@ -201,12 +209,19 @@ export class State extends EventEmitter {
         profiles: a.profiles,
         activeProfile: a.activeProfile,
         busy: a.busy,
+        pausedUntil: a.pausedUntil ?? null,
+        autoStopped: a.autoStopped ?? false,
+        autoStopReason: a.autoStopReason ?? null,
       })),
       history: this.history,
       alerts: this.alerts,
       events: this.events.slice(0, 30),
       busy: this.busy,
       userStopped: this.userStopped,
+      autoStopped: this.autoStopped,
+      autoStopReason: this.autoStopReason,
+      pausedUntil: this.pausedUntil,
+      pauseReason: this.pauseReason,
     };
   }
 }

@@ -30,7 +30,19 @@ async function writeAtomic(file: string, data: string, secret = false): Promise<
   await mkdir(path.dirname(file), { recursive: true });
   const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
   await writeFile(tmp, data, { encoding: "utf8", mode: secret ? 0o600 : 0o644 });
-  await rename(tmp, file);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(tmp, file);
+      break;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if ((code === "EPERM" || code === "EBUSY") && attempt < 3) {
+        await new Promise((r) => setTimeout(r, 50 * (attempt + 1)));
+        continue;
+      }
+      throw e;
+    }
+  }
   if (secret && platform() !== "win32") await chmod(file, 0o600);
 }
 

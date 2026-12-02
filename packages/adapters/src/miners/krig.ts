@@ -50,9 +50,9 @@ export const krig: MinerAdapter = {
     ];
     const c = p.clocks ?? {};
     if (c.coreLockMHz) args.push("--gpu-cclock", String(c.coreLockMHz));
-    if (c.coreOffsetMHz) args.push("--gpu-coffset", String(c.coreOffsetMHz));
+    if (c.coreOffsetMHz !== undefined) args.push("--gpu-coffset", String(c.coreOffsetMHz));
     if (c.memLockMHz) args.push("--gpu-mclock", String(c.memLockMHz));
-    if (c.memOffsetMHz) args.push("--gpu-moffset", String(c.memOffsetMHz));
+    if (c.memOffsetMHz !== undefined) args.push("--gpu-moffset", String(c.memOffsetMHz));
     if (c.powerLimitW) args.push("--gpu-plimit", String(c.powerLimitW));
     args.push(...(p.extraArgs ?? []));
     return { exe: p.exePath, args, cwd: path.dirname(p.exePath) };

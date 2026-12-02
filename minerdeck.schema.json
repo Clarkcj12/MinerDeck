@@ -1,0 +1,541 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "version": {
+      "type": "number",
+      "const": 1
+    },
+    "currency": {
+      "default": "USD",
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 3
+    },
+    "coin": {
+      "type": "string",
+      "minLength": 1
+    },
+    "wallet": {
+      "type": "string",
+      "minLength": 8
+    },
+    "pool": {
+      "type": "object",
+      "properties": {
+        "adapter": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "adapter"
+      ],
+      "additionalProperties": false
+    },
+    "price": {
+      "default": {
+        "adapter": "coinbase"
+      },
+      "type": "object",
+      "properties": {
+        "adapter": {
+          "default": "coinbase",
+          "type": "string",
+          "minLength": 1
+        },
+        "symbols": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "electricity": {
+      "type": "object",
+      "properties": {
+        "pricePerKwh": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "heating": {
+          "type": "object",
+          "properties": {
+            "offsetFraction": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "months": {
+              "maxItems": 12,
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 12
+              }
+            }
+          },
+          "required": [
+            "offsetFraction",
+            "months"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "pricePerKwh"
+      ],
+      "additionalProperties": false
+    },
+    "server": {
+      "default": {
+        "port": 8420,
+        "remoteAccess": {
+          "enabled": false,
+          "allow": [
+            "100.64.0.0/10",
+            "fd7a:115c:a1e0::/48"
+          ]
+        }
+      },
+      "type": "object",
+      "properties": {
+        "port": {
+          "default": 8420,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "remoteAccess": {
+          "default": {
+            "enabled": false,
+            "allow": [
+              "100.64.0.0/10",
+              "fd7a:115c:a1e0::/48"
+            ]
+          },
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "default": false,
+              "type": "boolean"
+            },
+            "allow": {
+              "default": [
+                "100.64.0.0/10",
+                "fd7a:115c:a1e0::/48"
+              ],
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "machine": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "profiles": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "miner": {
+                "type": "string",
+                "minLength": 1
+              },
+              "exePath": {
+                "type": "string",
+                "minLength": 1
+              },
+              "pool": {
+                "type": "object",
+                "properties": {
+                  "adapter": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "url": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "adapter",
+                  "url"
+                ],
+                "additionalProperties": false
+              },
+              "worker": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9._-]+$"
+              },
+              "apiPort": {
+                "default": 12000,
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "clocks": {
+                "type": "object",
+                "properties": {
+                  "coreLockMHz": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 5000
+                  },
+                  "coreOffsetMHz": {
+                    "type": "integer",
+                    "minimum": -1000,
+                    "maximum": 1000
+                  },
+                  "memLockMHz": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 30000
+                  },
+                  "memOffsetMHz": {
+                    "type": "integer",
+                    "minimum": -3000,
+                    "maximum": 3000
+                  },
+                  "powerLimitW": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 1000
+                  }
+                },
+                "additionalProperties": false
+              },
+              "extraArgs": {
+                "default": [],
+                "maxItems": 64,
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "logPath": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "miner",
+              "exePath",
+              "pool",
+              "worker"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "autostartProfile": {
+          "type": "string"
+        },
+        "watchdog": {
+          "default": {
+            "enabled": true,
+            "startupGraceSec": 45,
+            "noMinerSec": 60,
+            "zeroHashrateSec": 180,
+            "noShareMinutes": 20,
+            "maxRestartsPerHour": 4
+          },
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "startupGraceSec": {
+              "default": 45,
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "noMinerSec": {
+              "default": 60,
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 9007199254740991
+            },
+            "zeroHashrateSec": {
+              "default": 180,
+              "type": "integer",
+              "minimum": 30,
+              "maximum": 9007199254740991
+            },
+            "noShareMinutes": {
+              "default": 20,
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "maxRestartsPerHour": {
+              "default": 4,
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false
+        },
+        "thermalProtection": {
+          "default": {
+            "enabled": true,
+            "criticalTempC": 85,
+            "durationSec": 120
+          },
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "criticalTempC": {
+              "default": 85,
+              "type": "number",
+              "minimum": 50,
+              "maximum": 115
+            },
+            "durationSec": {
+              "default": 120,
+              "type": "integer",
+              "minimum": 15,
+              "maximum": 9007199254740991
+            },
+            "fallbackProfile": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "breakevenAutostop": {
+          "default": {
+            "enabled": false,
+            "minutes": 60,
+            "resumeMarginPct": 5,
+            "resumeMinutes": 30,
+            "includeHeating": true
+          },
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "default": false,
+              "type": "boolean"
+            },
+            "minutes": {
+              "default": 60,
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 9007199254740991
+            },
+            "resumeMarginPct": {
+              "default": 5,
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "resumeMinutes": {
+              "default": 30,
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 9007199254740991
+            },
+            "includeHeating": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "name",
+        "profiles"
+      ],
+      "additionalProperties": false
+    },
+    "agents": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9._-]+$"
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "certFingerprint": {
+            "type": "string",
+            "pattern": "^[0-9A-F]{2}(:[0-9A-F]{2}){31}$"
+          }
+        },
+        "required": [
+          "name",
+          "url"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "notifiers": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "ntfy"
+              },
+              "server": {
+                "default": "https://ntfy.sh",
+                "type": "string",
+                "format": "uri"
+              },
+              "topicSecret": {
+                "default": "ntfyTopic",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
+    "alerts": {
+      "default": {
+        "maxTempC": 80,
+        "hashrateDropPct": 15,
+        "workerOfflineMinutes": 15,
+        "priceMovePct": 10
+      },
+      "type": "object",
+      "properties": {
+        "maxTempC": {
+          "default": 80,
+          "type": "number",
+          "minimum": 40,
+          "maximum": 110
+        },
+        "hashrateDropPct": {
+          "default": 15,
+          "type": "number",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "workerOfflineMinutes": {
+          "default": 15,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "priceMovePct": {
+          "default": 10,
+          "type": "number",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "additionalProperties": false
+    },
+    "autotune": {
+      "default": {
+        "coreLockMHz": [
+          0,
+          2400,
+          2250,
+          2100,
+          1950,
+          1800
+        ],
+        "warmupSec": 60,
+        "measureSec": 150
+      },
+      "type": "object",
+      "properties": {
+        "coreLockMHz": {
+          "default": [
+            0,
+            2400,
+            2250,
+            2100,
+            1950,
+            1800
+          ],
+          "minItems": 2,
+          "maxItems": 12,
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "warmupSec": {
+          "default": 60,
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 9007199254740991
+        },
+        "measureSec": {
+          "default": 150,
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "version",
+    "coin",
+    "wallet",
+    "pool",
+    "electricity",
+    "machine"
+  ],
+  "additionalProperties": false
+}

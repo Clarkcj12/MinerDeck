@@ -40,4 +40,10 @@ describe.skipIf(!helper)("windowsOps (real helper)", () => {
       await rm(dir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it("lists matching processes via fast Win32 helper", async () => {
+    const ops = windowsOps(helper!);
+    const found = await ops.list([path.basename(process.execPath)]);
+    expect(found.some((p) => p.pid === process.pid)).toBe(true);
+  });
 });

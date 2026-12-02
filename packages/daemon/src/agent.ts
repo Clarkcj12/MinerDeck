@@ -1,0 +1,256 @@
+/**
+ * Remote rig agent transport:
+ *   - AgentServer: HTTPS server on a remote rig (self-signed cert + X-Agent-Key + CIDR allowlist)
+ *   - AgentPoller: dashboard-side poller & remote control forwarder with SHA-256 cert pinning
+ */
+import https from "node:https";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { ipInCidrs, isLoopbackIp, safeEqual } from "./auth.js";
+import type { Autotune } from "./autotune.js";
+import type { ProcessManager } from "./process.js";
+import type { AgentReport, State } from "./state.js";
+import type { Secrets } from "./store.js";
+import { pinnedHttpsJson, type AgentCert } from "./tls.js";
+
+const DEFAULT_AGENT_CIDRS = [
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "100.64.0.0/10",
+  "fd7a:115c:a1e0::/48",
+  "fc00::/7",
+];
+
+export type AgentControlBody =
+  | { action: "stop" }
+  | { action: "resume" }
+  | { action: "start"; profile: string }
+  | { action: "pause"; minutes?: number }
+  | { action: "tune"; profile?: string };
+
+export interface AgentServerDeps {
+  state: State;
+  cert: AgentCert;
+  agentKey: string;
+  processManager: ProcessManager;
+  autotune?: Autotune;
+  allowCidrs?: string[];
+}
+
+function readJsonBody(req: IncomingMessage, maxBytes = 4096): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (c: Buffer) => {
+      total += c.length;
+      if (total > maxBytes) {
+        req.destroy();
+        reject(new Error("payload too large"));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      if (!chunks.length) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      } catch {
+        reject(new Error("invalid json"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res: ServerResponse, code: number, data: unknown): void {
+  const body = Buffer.from(JSON.stringify(data));
+  res.writeHead(code, { "Content-Type": "application/json", "Content-Length": String(body.length) });
+  res.end(body);
+}
+
+export class AgentServer {
+  private server: https.Server;
+  private allowCidrs: string[];
+
+  constructor(private d: AgentServerDeps) {
+    this.allowCidrs = d.allowCidrs ?? DEFAULT_AGENT_CIDRS;
+    this.server = https.createServer({ cert: d.cert.certPem, key: d.cert.keyPem }, (req, res) => {
+      void this.handle(req, res);
+    });
+  }
+
+  listen(port: number, host = "0.0.0.0"): Promise<number> {
+    return new Promise((resolve, reject) => {
+      this.server.once("error", reject);
+      this.server.listen(port, host, () => {
+        this.server.off("error", reject);
+        resolve((this.server.address() as AddressInfo).port);
+      });
+    });
+  }
+
+  close(): Promise<void> {
+    this.server.closeAllConnections();
+    return new Promise((resolve) => this.server.close(() => resolve()));
+  }
+
+  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const remoteIp = req.socket.remoteAddress ?? "";
+    if (!isLoopbackIp(remoteIp) && !ipInCidrs(remoteIp, this.allowCidrs)) {
+      sendJson(res, 403, { error: "forbidden" });
+      return;
+    }
+    const keyHeader = req.headers["x-agent-key"];
+    const key = Array.isArray(keyHeader) ? (keyHeader[0] ?? "") : (keyHeader ?? "");
+    if (!key || !safeEqual(key, this.d.agentKey)) {
+      sendJson(res, 403, { error: "invalid agent key" });
+      return;
+    }
+
+    const urlPath = (req.url ?? "/").split("?")[0];
+    if (req.method === "GET" && urlPath === "/agent") {
+      const { state } = this.d;
+      const profiles = Object.fromEntries(
+        Object.entries(state.config.machine.profiles).map(([k, p]) => [k, p.name]),
+      );
+      const activeProf = state.local.activeProfile
+        ? state.config.machine.profiles[state.local.activeProfile]
+        : undefined;
+      const payload: Omit<AgentReport, "seenAt"> = {
+        name: state.config.machine.name,
+        worker: activeProf?.worker ?? null,
+        miner: state.local.miner,
+        devFee: state.local.devFee,
+        gpus: state.local.gpus,
+        profiles,
+        activeProfile: state.local.activeProfile,
+        busy: state.busy,
+        pausedUntil: state.pausedUntil,
+        autoStopped: state.autoStopped,
+        autoStopReason: state.autoStopReason,
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/control") {
+      let body: Record<string, unknown>;
+      try {
+        const raw = await readJsonBody(req);
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          sendJson(res, 400, { error: "expected JSON object" });
+          return;
+        }
+        body = raw as Record<string, unknown>;
+      } catch (e) {
+        sendJson(res, 400, { error: (e as Error).message });
+        return;
+      }
+
+      const actor = `agent:${this.d.state.config.machine.name}`;
+      const action = body.action;
+      let result: string;
+      if (action === "stop") {
+        result = this.d.processManager.control("stop", actor);
+      } else if (action === "resume") {
+        result = this.d.processManager.control("resume", actor);
+      } else if (action === "start" && typeof body.profile === "string") {
+        result = this.d.processManager.control({ start: body.profile }, actor);
+      } else if (action === "pause") {
+        const mins = typeof body.minutes === "number" ? body.minutes : 120;
+        result = this.d.processManager.control({ pauseMinutes: mins }, actor);
+      } else if (action === "tune") {
+        const prof =
+          typeof body.profile === "string"
+            ? body.profile
+            : (this.d.state.config.machine.autostartProfile ??
+              Object.keys(this.d.state.config.machine.profiles)[0]);
+        if (!this.d.autotune || !prof) {
+          sendJson(res, 400, { error: "autotune unavailable" });
+          return;
+        }
+        result = this.d.autotune.start(prof);
+      } else {
+        sendJson(res, 400, { error: "unknown control action" });
+        return;
+      }
+      sendJson(res, 200, { result });
+      return;
+    }
+
+    sendJson(res, 404, { error: "not found" });
+  }
+}
+
+export interface AgentPollerDeps {
+  state: State;
+  getSecrets: () => Secrets;
+  pollIntervalMs?: number;
+}
+
+export class AgentPoller {
+  private timer: NodeJS.Timeout | null = null;
+
+  constructor(private d: AgentPollerDeps) {}
+
+  start(): void {
+    void this.pollAll();
+    this.timer = setInterval(() => void this.pollAll(), this.d.pollIntervalMs ?? 5_000);
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  async pollAll(): Promise<void> {
+    const secrets = this.d.getSecrets();
+    await Promise.all(
+      this.d.state.config.agents.map(async (ag) => {
+        const key = secrets.agents?.[ag.name];
+        if (!key || !ag.certFingerprint) return;
+        try {
+          const base = ag.url.replace(/\/+$/, "");
+          const url = base.endsWith("/agent") ? base : `${base}/agent`;
+          const report = await pinnedHttpsJson<Omit<AgentReport, "seenAt">>(url, {
+            method: "GET",
+            headers: { "X-Agent-Key": key },
+            certFingerprint: ag.certFingerprint,
+            timeoutMs: 4_000,
+          });
+          this.d.state.agents.set(ag.name, { ...report, name: ag.name, seenAt: Date.now() });
+          this.d.state.changed();
+        } catch {
+          // Keep last report; snapshot() marks online=false after 30s stale.
+        }
+      }),
+    );
+  }
+
+  async control(agentName: string, body: AgentControlBody): Promise<string> {
+    const ag = this.d.state.config.agents.find((a) => a.name === agentName);
+    if (!ag) return `unknown agent "${agentName}"`;
+    const key = this.d.getSecrets().agents?.[ag.name];
+    if (!key) return `missing agent key in secrets.json for "${agentName}"`;
+    if (!ag.certFingerprint) return `missing certFingerprint for "${agentName}"`;
+    const base = ag.url.replace(/\/+$/, "").replace(/\/agent$/, "");
+    try {
+      const res = await pinnedHttpsJson<{ result: string }>(`${base}/control`, {
+        method: "POST",
+        headers: { "X-Agent-Key": key, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        certFingerprint: ag.certFingerprint,
+        timeoutMs: 8_000,
+      });
+      return res.result;
+    } catch (e) {
+      return `${agentName} not reachable (${(e as Error).message})`;
+    }
+  }
+}

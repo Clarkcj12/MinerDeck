@@ -75,6 +75,13 @@ export interface MinerAdapter {
   read(ctx: MinerContext): Promise<MinerStats | null>;
 }
 
+export interface PayoutsOptions {
+  /** Stop fetching once payouts are older than this date. */
+  since?: Date;
+  /** Stop fetching once a payout id is already known (pools return newest-first). */
+  stopAtId?: (id: string) => boolean;
+}
+
 // ------------------------------------------------------------------ pools
 export interface PoolAdapter {
   id: string;
@@ -83,7 +90,7 @@ export interface PoolAdapter {
   network(coin: CoinId, http: HttpGet): Promise<NetworkStats>;
   account(coin: CoinId, wallet: string, http: HttpGet): Promise<AccountStats>;
   workers(coin: CoinId, wallet: string, http: HttpGet): Promise<WorkerStats[]>;
-  payouts(coin: CoinId, wallet: string, http: HttpGet): Promise<Payout[]>;
+  payouts(coin: CoinId, wallet: string, http: HttpGet, opts?: PayoutsOptions): Promise<Payout[]>;
 }
 
 // ------------------------------------------------------------------ prices

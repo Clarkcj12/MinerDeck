@@ -42,6 +42,7 @@ async function resetNvidiaClocks(): Promise<void> {
 export function findHelper(): string | null {
   const candidates = [
     path.join(path.dirname(process.execPath), "minerdeck-ctrlc.exe"),
+    path.join(import.meta.dirname, "minerdeck-ctrlc.exe"),
     path.resolve(import.meta.dirname, "../../../helper-win/target/release/minerdeck-ctrlc.exe"),
   ];
   return candidates.find((p) => existsSync(p)) ?? null;
@@ -56,22 +57,30 @@ export function windowsOps(helper: string): ProcessOps {
       return pid;
     },
     async list(names) {
-      const filter = names.map((n) => `Name='${n.replace(/'/g, "")}'`).join(" or ");
-      const out = await exec(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `Get-CimInstance Win32_Process -Filter "${filter}" | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.Name)" }`,
-        ],
-        20_000,
-      ).catch(() => "");
-      return out
-        .split(/\r?\n/)
-        .map((l) => l.trim().split(" "))
-        .filter((f) => f.length >= 3)
-        .map(([pid, ppid, ...name]) => ({ pid: Number(pid), ppid: Number(ppid), name: name.join(" ") }));
+      if (!names.length) return [];
+      const parse = (out: string) =>
+        out
+          .split(/\r?\n/)
+          .map((l) => l.trim().split(" "))
+          .filter((f) => f.length >= 3)
+          .map(([pid, ppid, ...name]) => ({ pid: Number(pid), ppid: Number(ppid), name: name.join(" ") }));
+      // Prefer fast Win32 Toolhelp32 listing via minerdeck-ctrlc; fall back to PowerShell if older helper.
+      try {
+        return parse(await exec(helper, ["list", ...names], 10_000));
+      } catch {
+        const filter = names.map((n) => `Name='${n.replace(/'/g, "")}'`).join(" or ");
+        const out = await exec(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `Get-CimInstance Win32_Process -Filter "${filter}" | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.Name)" }`,
+          ],
+          20_000,
+        ).catch(() => "");
+        return parse(out);
+      }
     },
     async interrupt(pid) {
       return exec(helper, ["stop", String(pid)], 15_000).then(
@@ -203,10 +212,41 @@ export class ProcessManager {
 
   /**
    * Validate, then run in the background so callers never hang. `actor` is "local", "remote",
-   * "watchdog", "autotune" or "agent:<name>" — recorded in the audit log.
+   * "watchdog", "autotune", "thermal", "breakeven", or "agent:<name>" — recorded in the audit log.
    */
-  control(action: "stop" | { start: string }, actor: string): string {
+  control(action: "stop" | "resume" | { start: string } | { pauseMinutes: number }, actor: string): string {
     const { state } = this.d;
+    if (action === "resume") {
+      const prof = state.resumeProfile ?? this.config.machine.autostartProfile;
+      if (!prof || !(prof in this.config.machine.profiles)) return "no profile to resume";
+      return this.control({ start: prof }, actor);
+    }
+    if (typeof action === "object" && "pauseMinutes" in action) {
+      const mins = Math.max(5, Math.min(1440, Math.round(action.pauseMinutes)));
+      if (state.busy) return `busy: ${state.busy}`;
+      state.busy = `pausing for ${mins} min`;
+      state.resumeProfile = state.local.activeProfile ?? this.config.machine.autostartProfile ?? null;
+      state.pausedUntil = Date.now() + mins * 60_000;
+      state.pauseReason = `paused (${mins} min)`;
+      state.userStopped = false;
+      state.autoStopped = false;
+      state.autoStopReason = null;
+      state.changed();
+      void (async () => {
+        let result = "ok";
+        try {
+          if (await this.stopAll()) state.local.activeProfile = null;
+        } catch (e) {
+          result = (e as Error).message;
+          state.log(`control failed: ${result}`);
+        } finally {
+          state.busy = null;
+          state.changed();
+          this.d.audit?.(actor, "pause", `${mins}m`, result);
+        }
+      })();
+      return `pausing for ${mins} min`;
+    }
     if (action !== "stop" && !(action.start in this.config.machine.profiles))
       return `no profile "${action.start}"`;
     if (state.busy) return `busy: ${state.busy}`;
@@ -215,13 +255,27 @@ export class ProcessManager {
         ? "stopping miner"
         : `switching to "${this.config.machine.profiles[action.start]!.name}"`;
     state.busy = label;
-    if (actor !== "watchdog" && actor !== "autotune") state.userStopped = action === "stop";
+    const isSystem =
+      actor === "watchdog" || actor === "autotune" || actor === "thermal" || actor === "breakeven";
+    if (!isSystem) {
+      state.userStopped = action === "stop";
+      state.autoStopped = false;
+      state.autoStopReason = null;
+      state.pausedUntil = null;
+      state.pauseReason = null;
+    } else if (action !== "stop") {
+      state.pausedUntil = null;
+      state.pauseReason = null;
+    }
     state.changed();
     void (async () => {
       let result = "ok";
       try {
-        if (action === "stop") await this.stopAll();
-        else await this.start(action.start);
+        if (action === "stop") {
+          if (await this.stopAll()) state.local.activeProfile = null;
+        } else {
+          await this.start(action.start);
+        }
       } catch (e) {
         result = (e as Error).message;
         state.log(`control failed: ${result}`);
