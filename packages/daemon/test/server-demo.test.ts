@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import http from "node:http";
+import { networkInterfaces } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { krig } from "@minerdeck/adapters";
@@ -222,6 +223,114 @@ describe("DashboardServer & demo mode", () => {
       const cookie = String(good.headers["set-cookie"]?.[0] ?? "");
       expect(cookie).toContain("HttpOnly");
       expect(cookie).toContain("SameSite=Strict");
+    } finally {
+      await srv.close();
+      ledger.close();
+    }
+  });
+
+  const lanIp = Object.values(networkInterfaces())
+    .flat()
+    .find((e) => e && !e.internal && e.family === "IPv4")?.address;
+
+  it.skipIf(!lanIp)("refuses settings changes from an authenticated remote session", async () => {
+    const cfg = testConfig();
+    cfg.server.remoteAccess.enabled = true;
+    cfg.server.remoteAccess.allow = [`${lanIp}/32`];
+    const state = new State(cfg);
+    const ledger = new Ledger(":memory:");
+    const noopOps: ProcessOps = {
+      launch: async () => 1,
+      list: async () => [],
+      interrupt: async () => true,
+      forceKill: async () => {},
+      resetClocks: async () => {},
+    };
+    const pm = new ProcessManager({ state, ops: noopOps, miners: { krig }, sleep: async () => {} });
+    let saved = 0;
+    let keysSaved = 0;
+    const srv = new DashboardServer({
+      state,
+      ledger,
+      processManager: pm,
+      getSecrets: () => ({ passwordHash: hash }),
+      saveConfig: async () => {
+        saved++;
+      },
+      updateAgentKeys: async () => {
+        keysSaved++;
+      },
+    });
+    const hash = await hashPassword("super-secret-pass");
+    const port = await srv.listen(0, "0.0.0.0");
+    const host = `${lanIp}:${port}`;
+    const remote = (
+      p: string,
+      opts: { method?: string; headers?: Record<string, string>; body?: string } = {},
+    ) =>
+      new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
+        const r = http.request(
+          {
+            hostname: lanIp,
+            port,
+            path: p,
+            method: opts.method ?? "GET",
+            headers: {
+              Host: host,
+              ...(opts.body ? { "Content-Length": String(Buffer.byteLength(opts.body)) } : {}),
+              ...opts.headers,
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString("utf8"),
+              }),
+            );
+          },
+        );
+        r.on("error", reject);
+        if (opts.body) r.write(opts.body);
+        r.end();
+      });
+    try {
+      const login = await remote("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: "super-secret-pass" }),
+      });
+      expect(login.status).toBe(200);
+      const cookie = String(login.headers["set-cookie"]?.[0] ?? "").split(";")[0]!;
+      const { csrfToken } = JSON.parse(login.body) as { csrfToken: string };
+
+      const cfgRes = await remote("/api/config", { headers: { Cookie: cookie } });
+      expect(cfgRes.status).toBe(200);
+      expect(JSON.parse(cfgRes.body).canEdit).toBe(false);
+
+      const before = JSON.stringify(state.config);
+      const evil = structuredClone(state.config);
+      for (const prof of Object.values(evil.machine.profiles)) prof.exePath = "/tmp/not-a-miner.exe";
+      evil.server.remoteAccess.allow = ["0.0.0.0/0"];
+      const put = await remote("/api/config", {
+        method: "PUT",
+        headers: { Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
+        body: JSON.stringify({ config: evil, agentKeys: { laptop: "attacker-agent-key-123456" } }),
+      });
+      expect(put.status).toBe(403);
+      expect(JSON.stringify(state.config)).toBe(before);
+      expect(saved).toBe(0);
+      expect(keysSaved).toBe(0);
+
+      const pair = await remote("/api/pair/start", {
+        method: "POST",
+        headers: { Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "evil" }),
+      });
+      expect(pair.status).toBe(403);
     } finally {
       await srv.close();
       ledger.close();

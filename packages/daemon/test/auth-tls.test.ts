@@ -12,6 +12,7 @@ import {
   ipInCidrs,
   isLoopbackIp,
   normalizeIp,
+  parseHostHeader,
   verifyPassword,
 } from "../src/auth.js";
 import { ProcessManager, type ProcessOps, type ProcInfo } from "../src/process.js";
@@ -20,6 +21,16 @@ import { generateSelfSignedCert, loadOrCreateAgentCert, pinnedHttpsJson } from "
 import { testConfig } from "./helpers.js";
 
 describe("auth & network guards", () => {
+  it("parses Host headers with and without ports, including IPv6", () => {
+    expect(parseHostHeader("127.0.0.1:8420")).toEqual({ name: "127.0.0.1", port: "8420" });
+    expect(parseHostHeader("LocalHost")).toEqual({ name: "localhost", port: null });
+    expect(parseHostHeader("[::1]:8420")).toEqual({ name: "::1", port: "8420" });
+    expect(parseHostHeader("[::1]")).toEqual({ name: "::1", port: null });
+    expect(parseHostHeader("::1")).toEqual({ name: "::1", port: null });
+    expect(parseHostHeader("")).toEqual({ name: "", port: null });
+    expect(parseHostHeader(undefined)).toEqual({ name: "", port: null });
+  });
+
   it("hashes and verifies scrypt passwords", async () => {
     await expect(hashPassword("short")).rejects.toThrow(/8 characters/);
     const h = await hashPassword("correct-horse-battery");

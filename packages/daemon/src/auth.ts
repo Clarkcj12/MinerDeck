@@ -132,7 +132,6 @@ export function parseHostHeader(hostHeader: string | undefined): { name: string;
     return { name: h.slice(1, end), port: rest.startsWith(":") ? rest.slice(1) : null };
   }
   const idx = h.lastIndexOf(":");
-  if (idx > 0 && !h.includes(":", 0)) return { name: h, port: null };
   if (idx > 0 && h.indexOf(":") === idx) return { name: h.slice(0, idx), port: h.slice(idx + 1) };
   return { name: h, port: null };
 }

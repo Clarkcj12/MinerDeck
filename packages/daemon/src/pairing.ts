@@ -6,7 +6,7 @@
  *   + agentKey back to this dashboard — zero manual file transfers or key copy-pasting.
  */
 import { parseConfig, type Config } from "@minerdeck/core";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -89,10 +89,11 @@ export function localAdvertisedHosts(): Array<{ label: string; host: string }> {
       else if (ipInCidrs(e.address, ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"])) lan.push(e.address);
     }
   }
-  for (const ip of tailscale) add(`Tailscale (${ip})`, ip);
-  for (const ip of lan) add(`LAN (${ip})`, ip);
+  // Pairing is plain HTTP: only Tailscale (WireGuard) encrypts it. See SECURITY.md.
+  for (const ip of tailscale) add(`Tailscale (${ip}) — encrypted, recommended`, ip);
+  for (const ip of lan) add(`LAN (${ip}) — unencrypted, trusted network only`, ip);
   const h = hostname();
-  if (h) add(`Hostname (${h})`, h);
+  if (h) add(`Hostname (${h}) — unencrypted, trusted network only`, h);
   if (!out.length) add("Localhost", "127.0.0.1");
   return out;
 }
@@ -136,6 +137,17 @@ function readJson(req: IncomingMessage, maxBytes = 8192): Promise<unknown> {
   });
 }
 
+const sha256Hex = (buf: Buffer) => createHash("sha256").update(buf).digest("hex").toUpperCase();
+
+/** Max wrong pairing codes per source IP before that IP is refused, and in total before pairing is cancelled. */
+const MAX_BAD_PER_IP = 5;
+const MAX_BAD_TOTAL = 25;
+
+interface PairFile {
+  buf: Buffer;
+  sha256: string;
+}
+
 function psQuote(s: string): string {
   return `'${s.replace(/'/g, "''")}'`;
 }
@@ -144,6 +156,9 @@ export class PairingManager {
   private server: http.Server | null = null;
   private token: string | null = null;
   private badAttempts = 0;
+  private badAttemptsByIp = new Map<string, number>();
+  /** Agent files read once at start(), so the hashes in install.ps1 always match the bytes served. */
+  private files = new Map<string, PairFile>();
   private name: string | null = null;
   private expiresAt: number | null = null;
   private expiryTimer: NodeJS.Timeout | null = null;
@@ -185,8 +200,17 @@ export class PairingManager {
     }
 
     await this.cancel();
+    const files = new Map<string, PairFile>();
+    for (const fileName of ["minerdeck.cjs", "minerdeck-ctrlc.exe"]) {
+      const full = path.join(relDir, fileName);
+      if (!existsSync(full)) continue;
+      const buf = await readFile(full);
+      files.set(fileName, { buf, sha256: sha256Hex(buf) });
+    }
+    this.files = files;
     this.token = generatePairingCode();
     this.badAttempts = 0;
+    this.badAttemptsByIp.clear();
     this.name = name;
     this.paired = false;
     this.pairedUrl = null;
@@ -194,7 +218,7 @@ export class PairingManager {
     this.expiresAt = Date.now() + ttl;
 
     const srv = http.createServer((req, res) => {
-      void this.handle(req, res, relDir);
+      void this.handle(req, res);
     });
     this.server = srv;
     this.port = await new Promise<number>((resolve, reject) => {
@@ -221,6 +245,7 @@ export class PairingManager {
     this.token = null;
     this.expiresAt = null;
     this.port = 0;
+    this.files = new Map();
     if (srv) {
       srv.closeAllConnections();
       await new Promise<void>((resolve) => srv.close(() => resolve()));
@@ -232,6 +257,8 @@ export class PairingManager {
     const firstProf = Object.values(cfg.machine.profiles)[0];
     const poolUrl = firstProf?.pool.url ?? "stratum+ssl://prl.kryptex.network:8048";
     const rigName = this.name ?? "rig";
+    const cjsHash = this.files.get("minerdeck.cjs")?.sha256 ?? "";
+    const exeHash = this.files.get("minerdeck-ctrlc.exe")?.sha256 ?? "";
     return [
       "$ErrorActionPreference = 'Stop'",
       `Write-Host '=== MinerDeck 1-Command Rig Pairing (${rigName}) ===' -ForegroundColor Cyan`,
@@ -242,7 +269,15 @@ export class PairingManager {
       "New-Item -ItemType Directory -Force -Path $dir | Out-Null",
       `Write-Host 'Downloading agent bundle from desktop...'`,
       `Invoke-WebRequest -UseBasicParsing -Uri ${psQuote(`${baseUrl}/files/minerdeck.cjs`)} -OutFile (Join-Path $dir 'minerdeck.cjs')`,
-      `try { Invoke-WebRequest -UseBasicParsing -Uri ${psQuote(`${baseUrl}/files/minerdeck-ctrlc.exe`)} -OutFile (Join-Path $dir 'minerdeck-ctrlc.exe') } catch {}`,
+      `$cjs = Join-Path $dir 'minerdeck.cjs'`,
+      `if ((Get-FileHash $cjs -Algorithm SHA256).Hash -ne ${psQuote(cjsHash)}) { Remove-Item $cjs; throw 'minerdeck.cjs failed its SHA-256 check - re-run the pairing command' }`,
+      ...(exeHash
+        ? [
+            `try { Invoke-WebRequest -UseBasicParsing -Uri ${psQuote(`${baseUrl}/files/minerdeck-ctrlc.exe`)} -OutFile (Join-Path $dir 'minerdeck-ctrlc.exe') } catch {}`,
+            `$ctrlc = Join-Path $dir 'minerdeck-ctrlc.exe'`,
+            `if ((Test-Path $ctrlc) -and (Get-FileHash $ctrlc -Algorithm SHA256).Hash -ne ${psQuote(exeHash)}) { Remove-Item $ctrlc; throw 'minerdeck-ctrlc.exe failed its SHA-256 check - re-run the pairing command' }`,
+          ]
+        : []),
       "",
       "# Auto-detect installed miner under %USERPROFILE%\\Mining",
       "$minerAdapter = 'krig'",
@@ -265,6 +300,7 @@ export class PairingManager {
       "# Initialize config, self-signed TLS cert, and agentKey",
       `$initJson = & node (Join-Path $dir 'minerdeck.cjs') agent --init --name ${psQuote(rigName)} --coin ${psQuote(cfg.coin)} --wallet ${psQuote(cfg.wallet)} --pool ${psQuote(cfg.pool.adapter)} --pool-url ${psQuote(poolUrl)} --miner $minerAdapter --exe $exePath --price-per-kwh ${String(cfg.electricity.pricePerKwh)}`,
       "$info = $initJson | ConvertFrom-Json",
+      'Write-Host "Agent certificate fingerprint: $($info.fingerprint256)" -ForegroundColor Cyan',
       "",
       "# Write convenience launcher (self-elevates for clock locks & auto-tune)",
       "$bat = @'",
@@ -307,7 +343,7 @@ export class PairingManager {
     ].join("\r\n");
   }
 
-  private async handle(req: IncomingMessage, res: ServerResponse, relDir: string): Promise<void> {
+  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const remoteIp = req.socket.remoteAddress ?? "";
     if (!isLoopbackIp(remoteIp) && !ipInCidrs(remoteIp, PAIR_CIDRS)) {
       sendText(res, 403, "forbidden");
@@ -323,11 +359,23 @@ export class PairingManager {
     const shortMatch = pathname.match(/^\/p\/([^/]+)\/?$/);
     const fullMatch = pathname.match(/^\/pair\/([^/]+)\/(.+)$/);
     const provided = shortMatch?.[1] ?? fullMatch?.[1] ?? null;
-    if (!provided || !safeEqual(normalizeCode(provided), normalizeCode(this.token))) {
+    // Stray requests (favicon, port probes) aren't guesses: don't let them cancel pairing.
+    if (!provided) {
+      sendText(res, 404, "not found");
+      return;
+    }
+    const peer = normalizeIp(remoteIp);
+    if ((this.badAttemptsByIp.get(peer) ?? 0) >= MAX_BAD_PER_IP) {
+      sendText(res, 429, "too many invalid pairing codes");
+      return;
+    }
+    if (!safeEqual(normalizeCode(provided), normalizeCode(this.token))) {
+      this.badAttemptsByIp.set(peer, (this.badAttemptsByIp.get(peer) ?? 0) + 1);
       this.badAttempts++;
-      if (this.badAttempts >= 5) {
-        this.d.state.log("pairing cancelled after 5 invalid code attempts");
-        void this.cancel();
+      if (this.badAttempts >= MAX_BAD_TOTAL) {
+        this.d.state.log(`pairing cancelled after ${MAX_BAD_TOTAL} invalid code attempts`);
+        // Cancel after the 403 is written: cancel() closes every open connection, this one included.
+        res.once("finish", () => void this.cancel());
       }
       sendText(res, 403, "invalid pairing code");
       return;
@@ -343,13 +391,12 @@ export class PairingManager {
     }
 
     if (req.method === "GET" && (sub === "files/minerdeck.cjs" || sub === "files/minerdeck-ctrlc.exe")) {
-      const fileName = sub.slice("files/".length);
-      const full = path.join(relDir, fileName);
-      if (!existsSync(full)) {
+      const file = this.files.get(sub.slice("files/".length));
+      if (!file) {
         sendText(res, 404, "file not found");
         return;
       }
-      const buf = await readFile(full);
+      const { buf } = file;
       res.writeHead(200, {
         "Content-Type": "application/octet-stream",
         "Content-Length": String(buf.length),
@@ -373,7 +420,8 @@ export class PairingManager {
         return;
       }
 
-      const name = typeof body.name === "string" && NAME_RE.test(body.name) ? body.name : this.name!;
+      // Always register under the name chosen on the desktop: the rig must not pick (and overwrite) another agent.
+      const name = this.name!;
       const rawUrl = typeof body.url === "string" ? body.url.trim() : "";
       const fp = typeof body.certFingerprint === "string" ? body.certFingerprint.trim().toUpperCase() : "";
       const agentKey = typeof body.agentKey === "string" ? body.agentKey.trim() : "";
@@ -396,7 +444,7 @@ export class PairingManager {
       this.d.state.config = next;
       this.paired = true;
       this.pairedUrl = finalUrl;
-      this.d.state.log(`paired remote rig "${name}" (${finalUrl})`);
+      this.d.state.log(`paired remote rig "${name}" (${finalUrl}, cert ${fp.slice(0, 23)}…)`);
       this.d.onPaired?.(name, finalUrl);
       sendText(res, 200, JSON.stringify({ ok: true, name, url: finalUrl }), "application/json");
       // Single-use token: shut down the temporary pairing server right after response flushes

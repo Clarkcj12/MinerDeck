@@ -102,6 +102,7 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
   const [cfg, setCfg] = useState<MinerDeckConfig | null>(null);
   const [agentKeysPresent, setAgentKeysPresent] = useState<string[]>([]);
   const [canPersist, setCanPersist] = useState(true);
+  const [canEdit, setCanEdit] = useState(true);
   const [newAgentKeys, setNewAgentKeys] = useState<Record<string, string>>({});
   const [newProfKey, setNewProfKey] = useState("");
   const [busy, setBusy] = useState(false);
@@ -122,12 +123,14 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
             config: MinerDeckConfig;
             agentKeysPresent: string[];
             canPersist: boolean;
+            canEdit?: boolean;
           } | null,
         ) => {
           if (!d) return;
           setCfg(d.config);
           setAgentKeysPresent(d.agentKeysPresent);
           setCanPersist(d.canPersist);
+          setCanEdit(d.canEdit ?? true);
         },
       )
       .catch(() => setIssues(["Failed to load current config"]));
@@ -197,6 +200,7 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canEdit) return;
     if (!cfg) return;
     setIssues([]);
     setSavedMsg("");
@@ -384,7 +388,17 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
           ))}
         </div>
 
-        <div className="drawer-body">
+        {!canEdit && (
+          <div className="small">
+            Read-only: settings and rig pairing can only be changed on the mining PC itself (localhost).
+          </div>
+        )}
+
+        <fieldset
+          className="drawer-body"
+          disabled={!canEdit}
+          style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}
+        >
           {tab === "economics" && (
             <>
               <div className="form-grid">
@@ -1114,7 +1128,7 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
               </button>
             </>
           )}
-        </div>
+        </fieldset>
 
         {issues.length > 0 && (
           <div className="bad small">
@@ -1129,7 +1143,7 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
           <button type="button" onClick={onClose}>
             Close
           </button>
-          <button type="submit" className="active" disabled={busy}>
+          <button type="submit" className="active" disabled={busy || !canEdit}>
             {busy ? "Saving…" : "Save & apply"}
           </button>
         </div>

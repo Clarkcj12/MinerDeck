@@ -1,7 +1,7 @@
 /**
  * Main Dashboard HTTP + Server-Sent Events server (pure node:http, zero runtime deps).
  *
- * Security model (see docs/SECURITY.md):
+ * Security model (see SECURITY.md):
  *   - Localhost (127.0.0.1 / ::1): no password, but Host allowlist + Origin + X-CSRF-Token on POST.
  *   - Remote access (opt-in CIDR allowlist): requires scrypt password login -> HttpOnly SameSite=Strict
  *     session cookie, plus per-session CSRF token and Origin/Host checks.
@@ -386,11 +386,19 @@ export class DashboardServer {
         config: this.d.state.config,
         agentKeysPresent: agentKeys,
         canPersist: Boolean(this.d.saveConfig),
+        canEdit: kind === "local",
       });
       return;
     }
 
     if (req.method === "PUT" && pathname === "/api/config") {
+      // Config holds miner exePath/extraArgs, remote-access rules, agents and keys: changing it from a
+      // remote session would turn the dashboard password into code execution on this machine.
+      if (kind !== "local") {
+        this.d.ledger.audit(kind, "config", "remote settings change refused", "forbidden");
+        sendJson(res, 403, { error: "settings can only be changed on this machine (localhost)" });
+        return;
+      }
       let raw: Record<string, unknown>;
       try {
         const parsed = await readJsonBody(req, 65_536);
@@ -517,6 +525,11 @@ export class DashboardServer {
     }
 
     if (req.method === "POST" && pathname === "/api/pair/start") {
+      // Pairing writes a new agent + key into the config, so it is local-only like PUT /api/config.
+      if (kind !== "local") {
+        sendJson(res, 403, { error: "rig pairing can only be started on this machine (localhost)" });
+        return;
+      }
       if (!this.d.pairing) {
         sendJson(res, 400, { error: "pairing unavailable in this mode" });
         return;
