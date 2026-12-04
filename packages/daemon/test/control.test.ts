@@ -204,6 +204,26 @@ describe("Watchdog", () => {
     expect(stop).toHaveBeenCalledWith(expect.stringMatching(/thermal/), "thermal");
     expect(state.autoStopped).toBe(true);
     expect(notify).toHaveBeenCalledWith("Thermal shutdown", expect.any(String), 5);
+    expect(notify.mock.calls.at(-1)![1]).toContain("88°C");
+  });
+
+  it("words thermal alerts in °F when the user picked Fahrenheit, but still compares in °C", () => {
+    const cfg = testConfig();
+    cfg.tempUnit = "F";
+    const state = new State(cfg);
+    const stop = vi.fn();
+    const notify = vi.fn();
+    const w = new Watchdog({ state, restart: vi.fn(), stop, notify, tuning: () => false, startedAt: 0 });
+    state.local.miner = { miner: "krig", hashrate: 120 * TH, accepted: 5, rejected: 0, stale: 0 };
+    state.local.gpus = [{ index: 0, name: "GPU", watts: 180, tempC: 88.4 }];
+    const limitF = Math.round((cfg.machine.thermalProtection.criticalTempC * 9) / 5 + 32);
+    w.tick(T);
+    w.tick(T + 125_000);
+    expect(stop).toHaveBeenCalled();
+    const msg = notify.mock.calls.at(-1)![1] as string;
+    expect(msg).toContain("191°F");
+    expect(msg).toContain(`${limitF}°F`);
+    expect(msg).not.toContain("°C");
   });
 
   it("auto-pauses below break-even and auto-resumes with hysteresis when price recovers", () => {

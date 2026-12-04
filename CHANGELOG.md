@@ -21,5 +21,6 @@ include upgrade steps (for example config migrations).
   - Process manager, Watchdog with timed Pause/Resume, thermal protection fallback/shutdown, break-even auto-stop with hysteresis auto-resume, and heating-aware profit Autotune.
   - Zero-hardware `--demo` mode, first-run localhost Setup Server, and CLI (`minerdeck`, `agent`, `set-password`, `import-minedash`, `schema`).
 - `@minerdeck/web`: React 19 + Vite live dashboard UI with high-DPI Canvas charts (shared-Y history, gap breaking, hover tooltips), first-run Setup Wizard, remote Login view, Pause/Auto-tune/Agent controls, Audit Log, and Ledger.
+- Temperature unit setting (`tempUnit`: `"C"` or `"F"`, default `"C"`; the setup wizard suggests °F for US browsers). Temperatures are still stored and compared in °C; the dashboard, settings inputs and thermal notifications show the chosen unit in whole degrees.
 - `helper-win`: zero-dependency Rust Windows helper (`minerdeck-ctrlc`) supporting `launch`, graceful `stop`, and fast Win32 `list` via `CreateToolhelp32Snapshot`.
 - `docs/ADAPTERS.md`: how to write and test an adapter.

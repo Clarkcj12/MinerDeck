@@ -7,9 +7,34 @@ const UNITS: Array<[number, string]> = [
   [1e3, "kH/s"],
 ];
 
-/** GPU temperature in whole degrees: some drivers (e.g. laptop GPUs) report tenths. */
-export function fmtTempC(c: number | null | undefined): string {
-  return c == null || !Number.isFinite(c) ? "–" : `${Math.round(c)}°C`;
+export type TempUnit = "C" | "F";
+
+// Mirrors @minerdeck/core's temperature helpers (the web bundle doesn't depend on core).
+export const cToF = (c: number): number => (c * 9) / 5 + 32;
+/** °F → °C at 0.1 °C precision, so every whole °F round-trips to the same whole °F. */
+export const fToC = (f: number): number => Math.round((((f - 32) * 5) / 9) * 10) / 10;
+
+/** Temperatures are stored in °C; show them in whole degrees of the chosen unit. */
+export function fmtTemp(c: number | null | undefined, unit: TempUnit = "C"): string {
+  if (c == null || !Number.isFinite(c)) return "–";
+  return `${Math.round(unit === "F" ? cToF(c) : c)}°${unit}`;
+}
+
+/**
+ * A °C threshold as shown in a settings input: whole °F (every whole °F round-trips through the
+ * 0.1 °C stored value), or °C to one decimal so a value saved from °F (e.g. 83.3) isn't hidden.
+ */
+export const tempInputValue = (c: number, unit: TempUnit): number =>
+  unit === "F" ? Math.round(cToF(c)) : Math.round(c * 10) / 10;
+
+/** A settings input's number back to °C for storage. */
+export const tempFromInput = (v: number, unit: TempUnit): number => (unit === "F" ? fToC(v) : v);
+
+/** Suggest °F for US browsers, °C everywhere else. */
+export function defaultTempUnit(
+  locale: string = typeof navigator === "undefined" ? "" : navigator.language,
+): TempUnit {
+  return /-US$/i.test(locale) ? "F" : "C";
 }
 
 export function fmtNum(x: number | null | undefined, digits = 1): string {

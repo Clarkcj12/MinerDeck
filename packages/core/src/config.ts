@@ -75,6 +75,8 @@ export const ConfigSchema = z
     $schema: z.string().optional(),
     version: z.literal(1),
     currency: z.string().length(3).default("USD"),
+    /** Display unit for temperatures. Thresholds below are always stored in °C. */
+    tempUnit: z.enum(["C", "F"]).default("C"),
     coin: z.string().min(1),
     wallet: z.string().min(8),
     pool: z.object({ adapter: z.string().min(1) }).strict(),
