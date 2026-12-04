@@ -6,6 +6,7 @@
 import https from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { Config } from "@minerdeck/core";
 import { ipInCidrs, isLoopbackIp, safeEqual } from "./auth.js";
 import type { Autotune } from "./autotune.js";
 import type { ProcessManager } from "./process.js";
@@ -210,28 +211,49 @@ export class AgentPoller {
     }
   }
 
-  async pollAll(): Promise<void> {
-    const secrets = this.d.getSecrets();
-    await Promise.all(
-      this.d.state.config.agents.map(async (ag) => {
-        const key = secrets.agents?.[ag.name];
-        if (!key || !ag.certFingerprint) return;
-        try {
-          const base = ag.url.replace(/\/+$/, "");
-          const url = base.endsWith("/agent") ? base : `${base}/agent`;
-          const report = await pinnedHttpsJson<Omit<AgentReport, "seenAt">>(url, {
-            method: "GET",
-            headers: { "X-Agent-Key": key },
-            certFingerprint: ag.certFingerprint,
-            timeoutMs: 4_000,
-          });
-          this.d.state.agents.set(ag.name, { ...report, name: ag.name, seenAt: Date.now() });
-          this.d.state.changed();
-        } catch {
-          // Keep last report; snapshot() marks online=false after 30s stale.
-        }
-      }),
-    );
+  /** Latest queued poll per agent. Polls of one agent never overlap, so results can't arrive out of order. */
+  private inFlight = new Map<string, Promise<void>>();
+
+  /**
+   * Poll every configured agent. A scheduled poll joins one already running. `fresh` (after pairing
+   * or a settings change) queues a new poll after it instead, using the config and keys as they are
+   * then, so it never reuses a request made with the old address or key.
+   */
+  async pollAll(opts: { fresh?: boolean } = {}): Promise<void> {
+    await Promise.all(this.d.state.config.agents.map((ag) => this.queue(ag.name, opts.fresh ?? false)));
+  }
+
+  private queue(name: string, fresh: boolean): Promise<void> {
+    const running = this.inFlight.get(name);
+    if (running && !fresh) return running;
+    const p = (running ?? Promise.resolve()).then(() => {
+      const ag = this.d.state.config.agents.find((a) => a.name === name);
+      return ag ? this.pollOne(ag) : undefined;
+    });
+    this.inFlight.set(name, p);
+    p.finally(() => {
+      if (this.inFlight.get(name) === p) this.inFlight.delete(name);
+    }).catch(() => undefined); // the caller gets p itself; this cleanup chain must not reject unhandled
+    return p;
+  }
+
+  private async pollOne(ag: Config["agents"][number]): Promise<void> {
+    const key = this.d.getSecrets().agents?.[ag.name];
+    if (!key || !ag.certFingerprint) return;
+    try {
+      const base = ag.url.replace(/\/+$/, "");
+      const url = base.endsWith("/agent") ? base : `${base}/agent`;
+      const report = await pinnedHttpsJson<Omit<AgentReport, "seenAt">>(url, {
+        method: "GET",
+        headers: { "X-Agent-Key": key },
+        certFingerprint: ag.certFingerprint,
+        timeoutMs: 4_000,
+      });
+      this.d.state.agents.set(ag.name, { ...report, name: ag.name, seenAt: Date.now() });
+      this.d.state.changed();
+    } catch {
+      // Keep last report; snapshot() marks online=false after 30s stale.
+    }
   }
 
   async control(agentName: string, body: AgentControlBody): Promise<string> {

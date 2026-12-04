@@ -2,7 +2,7 @@ import { X509Certificate } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { krig } from "@minerdeck/adapters";
 import { AgentPoller, AgentServer } from "../src/agent.js";
 import {
@@ -153,7 +153,23 @@ describe("pure-Node TLS & HTTPS AgentServer", () => {
         getSecrets: () => ({ agents: { laptop: "secret-agent-key" } }),
       });
 
-      await poller.pollAll();
+      // A manual poll (e.g. after pairing) during a scheduled one shares it instead of racing it.
+      const pollOne = vi.spyOn(poller as unknown as { pollOne: () => Promise<void> }, "pollOne");
+      await Promise.all([poller.pollAll(), poller.pollAll()]);
+      expect(pollOne).toHaveBeenCalledTimes(1);
+      // After pairing or a settings change, the poll waits for the running one, then polls again.
+      let running = 0;
+      let overlapped = false;
+      pollOne.mockImplementation(async () => {
+        if (running++) overlapped = true;
+        await new Promise((r) => setTimeout(r, 20));
+        running--;
+      });
+      pollOne.mockClear();
+      await Promise.all([poller.pollAll(), poller.pollAll({ fresh: true }), poller.pollAll()]);
+      expect(pollOne).toHaveBeenCalledTimes(2);
+      expect(overlapped).toBe(false);
+      pollOne.mockRestore();
       const rep = dashState.agents.get("laptop");
       expect(rep?.miner?.hashrate).toBe(60e12);
       expect(rep?.activeProfile).toBe("tuned");

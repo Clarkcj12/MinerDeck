@@ -441,7 +441,7 @@ export class DashboardServer {
       this.invalidateLedgerCache();
       this.d.state.log("settings updated");
       this.d.ledger.audit(kind, "config", "updated settings", "ok");
-      void this.d.agents?.pollAll();
+      void this.d.agents?.pollAll({ fresh: true });
       sendJson(res, 200, {
         ok: true,
         config: next,

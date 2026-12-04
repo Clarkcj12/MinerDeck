@@ -19,9 +19,16 @@ function setup(opts: { tempUnit?: "C" | "F"; tuning?: boolean } = {}) {
   state.local.gpus = [{ index: 0, name: "RTX 5070", watts: 215, tempC: 67 }];
   const notify = vi.fn();
   const checker = new AlertChecker({ state, notify, tuning: () => opts.tuning ?? false });
+  // Like the daemon: the local collector refreshes this PC's readings every couple of seconds.
+  const collector = { running: true };
+  const tick = checker.tick.bind(checker);
+  checker.tick = (now = Date.now()) => {
+    if (collector.running) state.local.updatedAt = now;
+    tick(now);
+  };
   /** Notifications with this title, as [title, message, priority]. */
   const sent = (title: string) => notify.mock.calls.filter((c) => c[0] === title);
-  return { state, notify, checker, sent };
+  return { state, notify, checker, sent, collector };
 }
 
 function laptop(now: number, over: Partial<AgentReport> = {}): AgentReport {
@@ -120,7 +127,7 @@ describe("AlertChecker", () => {
     expect(tuning.sent("GPU running hot")).toHaveLength(0);
 
     const paused = setup();
-    paused.state.agents.set("laptop", laptop(T0, { userStopped: true, miner: null }));
+    paused.state.agents.set("laptop", laptop(T0, { pausedUntil: T0 + 60 * MIN, miner: null }));
     run(paused.checker, T0, T0 + 20 * MIN, (now) => {
       paused.state.agents.get("laptop")!.seenAt = now;
     });
@@ -342,6 +349,7 @@ describe("AlertChecker", () => {
       state.local.gpus[0]!.tempC = 85;
       checker.tick(start);
       checker.tick(start + 31_000);
+      expect(state.alerts).toEqual(["desktop: GPU at 85°C (alert at 80°C)"]); // on the panel every time
       state.local.gpus[0]!.tempC = 70;
       checker.tick(start + 33_000);
       checker.tick(start + 64_000);
@@ -356,15 +364,69 @@ describe("AlertChecker", () => {
 
   it("only pushes a dashboard update when the alert list changes", () => {
     const { state, checker } = setup();
-    const changes = vi.fn();
-    state.on("change", changes);
+    let changes = 0;
+    let logged = 0;
+    state.on("change", () => changes++);
+    state.on("event", () => logged++); // state.log() also emits "change"
+    const listPushes = () => changes - logged;
     state.local.gpus[0]!.tempC = 85;
     checker.tick(T0);
+    expect(listPushes()).toBe(0);
     checker.tick(T0 + 31_000);
-    const afterRaise = changes.mock.calls.length;
-    expect(afterRaise).toBeGreaterThan(0);
+    expect(state.alerts).toEqual(["desktop: GPU at 85°C (alert at 80°C)"]);
+    expect(listPushes()).toBe(1);
     checker.tick(T0 + 33_000);
     checker.tick(T0 + 35_000);
-    expect(changes.mock.calls.length).toBe(afterRaise);
+    expect(listPushes()).toBe(1);
+  });
+
+  it("warns about a hot GPU even when the miner isn't reporting (e.g. it crashed)", () => {
+    const { state, checker, sent } = setup();
+    state.local.miner = null;
+    state.local.gpus[0]!.tempC = 86;
+    run(checker, T0, T0 + 40_000);
+    expect(sent("GPU running hot")).toHaveLength(1);
+  });
+
+  it("stops trusting this PC's readings when the local collector stalls", () => {
+    const { state, checker, sent, collector } = setup();
+    collector.running = false;
+    state.local.updatedAt = T0 - 5 * MIN; // last good read, now old
+    state.local.gpus[0]!.tempC = 90;
+    run(checker, T0, T0 + 2 * MIN);
+    expect(sent("GPU running hot")).toHaveLength(0);
+    collector.running = true;
+    run(checker, T0 + 2 * MIN, T0 + 3 * MIN);
+    expect(sent("GPU running hot")).toHaveLength(1);
+  });
+
+  it("keeps this PC and an agent with the same name apart", () => {
+    const { state, checker, sent } = setup();
+    state.config.agents = [{ name: "desktop", url: "https://100.80.1.9:8421", certFingerprint: FP }];
+    state.local.gpus[0]!.tempC = 85;
+    // The agent named "desktop" is cool; it must not clear or reset this PC's alert.
+    run(checker, T0, T0 + 2 * MIN, (now) => state.agents.set("desktop", laptop(now, { name: "desktop" })));
+    expect(sent("GPU running hot")).toHaveLength(1);
+    expect(sent("GPU running hot: recovered")).toHaveLength(0);
+    expect(state.alerts).toEqual(["desktop: GPU at 85°C (alert at 80°C)"]);
+  });
+
+  it("clears an offline alert when pool shares resume, even if the miner's API still says nothing", () => {
+    const { state, checker, sent } = setup();
+    state.agents.set("laptop", laptop(T0, { miner: null }));
+    let lastShare = T0 - 30 * MIN;
+    run(checker, T0, T0 + 20 * MIN, (now) => {
+      state.agents.get("laptop")!.seenAt = now;
+      state.pool.updatedAt = now;
+      state.pool.workers = [worker("laptop", lastShare)];
+    });
+    expect(sent("Rig offline").filter((c) => String(c[1]).startsWith("laptop:"))).toHaveLength(1);
+    run(checker, T0 + 20 * MIN, T0 + 21 * MIN, (now) => {
+      lastShare = now;
+      state.agents.get("laptop")!.seenAt = now;
+      state.pool.updatedAt = now;
+      state.pool.workers = [worker("laptop", lastShare)];
+    });
+    expect(sent("Rig offline: recovered").map((c) => c[1])).toContain("laptop: back online");
   });
 });

@@ -234,7 +234,12 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
   const ops = defaultOps();
   const notifiers = makeNotifiers(cfg, secrets);
   const notify = (title: string, message: string, priority: 3 | 4 | 5) => {
-    for (const n of notifiers) void n.send({ title, message, priority }).catch(() => undefined);
+    for (const n of notifiers)
+      void n
+        .send({ title, message, priority })
+        .catch((e: unknown) =>
+          state.log(`notification failed (${title}): ${e instanceof Error ? e.message : String(e)}`),
+        );
   };
 
   const pm = new ProcessManager({
@@ -284,7 +289,7 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
     updateAgentKeys,
     onPaired: (name, url) => {
       ledger.audit("local", "pair:complete", `${name} (${url})`, "ok");
-      void agents.pollAll();
+      void agents.pollAll({ fresh: true });
     },
   });
   const server = new DashboardServer({

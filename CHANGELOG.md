@@ -22,6 +22,11 @@ include upgrade steps (for example config migrations).
   - Zero-hardware `--demo` mode, first-run localhost Setup Server, and CLI (`minerdeck`, `agent`, `set-password`, `import-minedash`, `schema`).
 - `@minerdeck/web`: React 19 + Vite live dashboard UI with high-DPI Canvas charts (shared-Y history, gap breaking, hover tooltips), first-run Setup Wizard, remote Login view, Pause/Auto-tune/Agent controls, Audit Log, and Ledger.
 - Alerts: the `alerts` settings now work. GPU temperature, hashrate drop, rig offline and 24 h price move are checked for this PC, paired agents and pool-only workers; active alerts show in the dashboard's Alerts panel and are sent (with a "recovered" follow-up) through the configured notifiers, at most once per alert every 30 min. Stopped, paused or tuning machines are skipped. Agents now report `userStopped`.
+
+### Fixed
+
+- Polls of this PC's miner, the pool, the REST price and each agent no longer overlap, so a slow older result can't overwrite a newer one (or be stamped as current). After pairing or a settings change, agents are polled again with the new address and key instead of reusing a poll already in progress.
+- Failed notifications are written to the event log instead of being dropped silently.
 - Temperature unit setting (`tempUnit`: `"C"` or `"F"`, default `"C"`; the setup wizard suggests °F for US browsers). Temperatures are still stored and compared in °C; the dashboard, settings inputs and thermal notifications show the chosen unit in whole degrees.
 - `helper-win`: zero-dependency Rust Windows helper (`minerdeck-ctrlc`) supporting `launch`, graceful `stop`, and fast Win32 `list` via `CreateToolhelp32Snapshot`.
 - `docs/ADAPTERS.md`: how to write and test an adapter.

@@ -10,6 +10,9 @@
  * Active conditions are listed in `state.alerts` (the dashboard's Alerts panel). Notifications go
  * out when an alert starts and when it recovers, at most once per alert per cooldown window.
  * Machines the user stopped, paused or is tuning are skipped and their alerts cleared silently.
+ *
+ * State is keyed by a machine id ("local", "agent:<name>"), not the display name, so an agent that
+ * happens to share this PC's name can't overwrite its alert state.
  */
 import { formatTemp } from "@minerdeck/core";
 import type { State } from "./state.js";
@@ -43,11 +46,14 @@ interface Rule {
 }
 
 interface Watched {
+  /** Stable key for alert state: "local" or "agent:<name>". */
+  id: string;
+  /** Display name used in messages. */
   name: string;
   local: boolean;
   /** Stopped, paused, auto-stopped, busy or tuning on purpose (for agents: per their last report). */
   suppressed: boolean;
-  /** Fresh data from this machine (always true for this PC). */
+  /** Fresh data from this machine (this PC: the local collector ran recently). */
   fresh: boolean;
   hashrate: number | null;
   tempC: number | null;
@@ -60,6 +66,7 @@ const BASELINE_MS = 15 * 60_000;
 const WARMUP_MS = 5 * 60_000;
 const POOL_FRESH_MS = 5 * 60_000;
 const AGENT_FRESH_MS = 30_000;
+const LOCAL_FRESH_MS = 30_000;
 const QUOTE_FRESH_MS = 15 * 60_000;
 
 function fmtHashrate(hs: number): string {
@@ -107,9 +114,9 @@ export class AlertChecker {
     this.checkPrice(now);
 
     for (const key of this.slots.keys()) if (!this.touched.has(key)) this.slots.delete(key);
-    const names = new Set(machines.map((m) => m.name));
+    const ids = new Set(machines.map((m) => m.id));
     for (const map of [this.samples, this.lockedBaseline, this.okAt])
-      for (const k of map.keys()) if (!names.has(k) && !k.startsWith("pool:")) map.delete(k);
+      for (const k of map.keys()) if (!ids.has(k) && !k.startsWith("pool:")) map.delete(k);
 
     const active = [...this.slots.entries()]
       .filter(([, s]) => s.active)
@@ -126,8 +133,11 @@ export class AlertChecker {
     const { state } = this.d;
     const c = state.config;
     const localProfile = state.local.activeProfile;
+    // Stale if the local collector stopped completing: don't keep sampling cached readings.
+    const localFresh = now - state.local.updatedAt <= LOCAL_FRESH_MS;
     const out: Watched[] = [
       {
+        id: "local",
         name: c.machine.name,
         local: true,
         suppressed:
@@ -136,9 +146,9 @@ export class AlertChecker {
           (state.pausedUntil != null && state.pausedUntil > now) ||
           state.busy != null ||
           this.d.tuning(),
-        fresh: true,
-        hashrate: state.local.miner?.hashrate ?? null,
-        tempC: maxTemp(state.local.gpus.map((g) => g.tempC)),
+        fresh: localFresh,
+        hashrate: localFresh ? (state.local.miner?.hashrate ?? null) : null,
+        tempC: localFresh ? maxTemp(state.local.gpus.map((g) => g.tempC)) : null,
         profile: localProfile,
         worker: c.machine.profiles[localProfile ?? ""]?.worker ?? null,
       },
@@ -147,6 +157,7 @@ export class AlertChecker {
       const r = state.agents.get(ag.name);
       const fresh = r != null && now - r.seenAt <= AGENT_FRESH_MS;
       out.push({
+        id: `agent:${ag.name}`,
         name: ag.name,
         local: false,
         // Uses the last report even when stale: a laptop stopped and then shut is not "offline".
@@ -169,8 +180,9 @@ export class AlertChecker {
 
   // ---------------------------------------------------------------- rules
   private checkTemp(m: Watched, now: number): void {
-    const key = `temp:${m.name}`;
-    if (m.suppressed || !m.fresh || m.hashrate == null || m.tempC == null) {
+    const key = `temp:${m.id}`;
+    // No hashrate requirement: a GPU that's hot after the miner crashed is still worth a warning.
+    if (m.suppressed || !m.fresh || m.tempC == null) {
       this.silentClear(key);
       return;
     }
@@ -190,20 +202,20 @@ export class AlertChecker {
   }
 
   private checkHashrate(m: Watched, now: number): void {
-    const key = `hashrate:${m.name}`;
-    let buf = this.samples.get(m.name);
+    const key = `hashrate:${m.id}`;
+    let buf = this.samples.get(m.id);
     // No miner at all is the offline alert's job; 0 H/s from a running miner is a 100 % drop.
     if (m.suppressed || !m.fresh || m.hashrate == null) {
-      this.samples.delete(m.name);
-      this.lockedBaseline.delete(m.name);
+      this.samples.delete(m.id);
+      this.lockedBaseline.delete(m.id);
       this.silentClear(key);
       return;
     }
     if (!buf || buf.profile !== m.profile) {
       // New or switched profile: a different hashrate is expected, so start a fresh baseline.
       buf = { profile: m.profile, points: [] };
-      this.samples.set(m.name, buf);
-      this.lockedBaseline.delete(m.name);
+      this.samples.set(m.id, buf);
+      this.lockedBaseline.delete(m.id);
       this.silentClear(key);
     }
     const last = buf.points.at(-1);
@@ -218,12 +230,12 @@ export class AlertChecker {
 
     const pct = this.d.state.config.alerts.hashrateDropPct;
     // Lock the baseline once a drop starts, so a lasting drop can't drag it down and "recover".
-    const baseline = this.lockedBaseline.get(m.name) ?? median(older);
+    const baseline = this.lockedBaseline.get(m.id) ?? median(older);
     if (baseline <= 0) return;
     const current = mean(recent);
     const raise = current <= baseline * (1 - pct / 100);
     const clear = current >= baseline * (1 - Math.max(2, pct - 5) / 100);
-    if (raise && !this.lockedBaseline.has(m.name)) this.lockedBaseline.set(m.name, baseline);
+    if (raise && !this.lockedBaseline.has(m.id)) this.lockedBaseline.set(m.id, baseline);
     const dropPct = Math.round((1 - current / baseline) * 100);
     this.step(key, now, {
       raise,
@@ -236,7 +248,7 @@ export class AlertChecker {
       priority: 4,
     });
     const slot = this.slots.get(key);
-    if (!slot?.active && !slot?.pendingSince) this.lockedBaseline.delete(m.name);
+    if (!slot?.active && !slot?.pendingSince) this.lockedBaseline.delete(m.id);
   }
 
   /**
@@ -261,32 +273,36 @@ export class AlertChecker {
       worker ? workers.get(worker)?.lastShareAt?.getTime() : undefined;
 
     for (const m of machines) {
-      const key = `offline:${m.name}`;
-      this.okAt.set(m.name, this.okAt.get(m.name) ?? now); // first sight (incl. a newly paired agent)
+      const key = `offline:${m.id}`;
+      this.okAt.set(m.id, this.okAt.get(m.id) ?? now); // first sight (incl. a newly paired agent)
       if (m.suppressed) {
-        this.okAt.set(m.name, now);
+        this.okAt.set(m.id, now);
         this.silentClear(key);
         continue;
       }
       const hashing = m.fresh && m.hashrate != null && m.hashrate > 0;
       const share = lastShare(m.worker);
-      if (poolHealthy && share != null) goodAt(m.name, share);
-      if (!poolHealthy && hashing) goodAt(m.name, now);
+      if (poolHealthy && share != null) goodAt(m.id, share);
+      if (!poolHealthy && hashing) goodAt(m.id, now);
       let working: boolean | null;
       let why: string;
       if (m.fresh && !hashing) {
-        working = false;
+        // The miner's own API says it isn't hashing, but fresh pool shares prove otherwise
+        // (e.g. its API port is wrong or blocked).
+        working = poolHealthy && shareFresh(m.worker);
         why = `miner not running for ${minutes} min`;
       } else if (poolHealthy) {
         working = shareFresh(m.worker);
         why = m.fresh
           ? `no shares at the pool for ${minutes} min`
-          : `not reachable and no shares at the pool for ${minutes} min`;
+          : m.local
+            ? `no readings from the miner and no shares at the pool for ${minutes} min`
+            : `not reachable and no shares at the pool for ${minutes} min`;
       } else {
         working = null; // can't confirm shares: never raise or clear on a pool API outage
         why = "";
       }
-      this.verdict(key, m.name, working, now, limitMs, {
+      this.verdict(key, m.id, working, now, limitMs, {
         title: "Rig offline",
         message: `${m.name}: ${why}`,
         recovered: `${m.name}: back online`,

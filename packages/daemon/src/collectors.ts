@@ -33,6 +33,10 @@ export class Collectors {
   private streamAliveAt = 0;
   private backoffMs = 2000;
   private stopped = false;
+  /** One run of each poll at a time, so a slow older run can't land after (and overwrite) a newer one. */
+  private localRun: Promise<void> | null = null;
+  private poolRun: Promise<void> | null = null;
+  private priceRun: Promise<void> | null = null;
 
   constructor(private d: CollectorDeps) {}
 
@@ -63,7 +67,12 @@ export class Collectors {
   }
 
   /** Which profile's miner to read: the active one, else try each configured profile. */
-  async tickLocal(): Promise<void> {
+  tickLocal(): Promise<void> {
+    this.localRun ??= this.readLocal().finally(() => (this.localRun = null));
+    return this.localRun;
+  }
+
+  private async readLocal(): Promise<void> {
     const { state, miners } = this.d;
     const profiles = state.config.machine.profiles;
     const order = [state.local.activeProfile, ...Object.keys(profiles)].filter(
@@ -97,7 +106,12 @@ export class Collectors {
     state.changed();
   }
 
-  async tickPool(): Promise<void> {
+  tickPool(): Promise<void> {
+    this.poolRun ??= this.readPool().finally(() => (this.poolRun = null));
+    return this.poolRun;
+  }
+
+  private async readPool(): Promise<void> {
     const { state, pool, http } = this.d;
     const { coin, wallet } = state.config;
     try {
@@ -157,7 +171,12 @@ export class Collectors {
   }
 
   /** REST spot price when the stream hasn't spoken for 30 s (or there is no stream). */
-  async tickPriceFallback(): Promise<void> {
+  tickPriceFallback(): Promise<void> {
+    this.priceRun ??= this.readPriceFallback().finally(() => (this.priceRun = null));
+    return this.priceRun;
+  }
+
+  private async readPriceFallback(): Promise<void> {
     const { state, price, http } = this.d;
     if (this.stream && this.now - this.streamAliveAt < 30_000 && state.price.quote) return;
     const sym = this.symbol();
