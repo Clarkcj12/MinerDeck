@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { fmtHashrate, fmtNum, fmtPayoutEta, fmtRemaining, pickHashrateUnit } from "./format.js";
+import { fmtHashrate, fmtNum, fmtPayoutEta, fmtRemaining, fmtTempC, pickHashrateUnit } from "./format.js";
 
 describe("web formatting helpers", () => {
+  it("shows GPU temperatures in whole degrees", () => {
+    expect(fmtTempC(71.29)).toBe("71°C");
+    expect(fmtTempC(67)).toBe("67°C");
+    expect(fmtTempC(null)).toBe("–");
+  });
+
   it("formats numbers and hashrates cleanly", () => {
     expect(fmtNum(null)).toBe("--");
     expect(fmtNum(1.234, 2)).toBe("1.23");

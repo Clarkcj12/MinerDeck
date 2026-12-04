@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import type { HttpGet, Quote } from "@minerdeck/core";
@@ -52,7 +53,8 @@ describe("krig", () => {
 
   it("builds the tuned launch command and turns telemetry off", () => {
     const spec = krig.launch({
-      exePath: "C:\\Mining\\krig-miner-1.8.2\\krig-miner.exe",
+      // Native separators: launch() sets cwd with the host OS's path.dirname.
+      exePath: path.join("Mining", "krig-miner-1.8.2", "krig-miner.exe"),
       pool: { adapter: "kryptex", url: "stratum+ssl://prl.kryptex.network:8048" },
       wallet: WALLET,
       worker: "rtx5070-krig",

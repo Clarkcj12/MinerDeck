@@ -7,6 +7,11 @@ const UNITS: Array<[number, string]> = [
   [1e3, "kH/s"],
 ];
 
+/** GPU temperature in whole degrees: some drivers (e.g. laptop GPUs) report tenths. */
+export function fmtTempC(c: number | null | undefined): string {
+  return c == null || !Number.isFinite(c) ? "–" : `${Math.round(c)}°C`;
+}
+
 export function fmtNum(x: number | null | undefined, digits = 1): string {
   if (x == null || Number.isNaN(x)) return "--";
   return x.toFixed(digits);
