@@ -28,6 +28,7 @@ export interface CollectorDeps {
 
 export class Collectors {
   private timers: NodeJS.Timeout[] = [];
+  private reconnectTimer: NodeJS.Timeout | null = null;
   private stream: PriceStream | null = null;
   private streamAliveAt = 0;
   private backoffMs = 2000;
@@ -53,6 +54,10 @@ export class Collectors {
     this.stopped = true;
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.stream?.close();
     this.stream = null;
   }
@@ -142,7 +147,11 @@ export class Collectors {
         if (this.stopped) return;
         const wait = this.backoffMs;
         this.backoffMs = Math.min(this.backoffMs * 2, 60_000);
-        this.timers.push(setTimeout(() => this.openStream(), wait));
+        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          this.openStream();
+        }, wait);
       },
     );
   }

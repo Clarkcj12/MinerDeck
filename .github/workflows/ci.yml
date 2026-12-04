@@ -29,6 +29,7 @@ jobs:
           cargo clippy --release -- -D warnings
           cargo build --release
       - run: pnpm install --frozen-lockfile
+      - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm format:check

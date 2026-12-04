@@ -1,5 +1,7 @@
 dist
 coverage
+release
 pnpm-lock.yaml
 helper-win/target
 **/fixtures/**
+minerdeck.schema.json

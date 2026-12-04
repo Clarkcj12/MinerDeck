@@ -127,22 +127,30 @@ export const kryptex: PoolAdapter = {
     }));
   },
 
-  async payouts(coin, wallet, http: HttpGet) {
+  async payouts(coin, wallet, http: HttpGet, opts) {
     const out = [];
     let url: string | null = `${BASE}/${ticker(coin)}/api/v1/miner/payouts/${enc(wallet)}`;
+    const sinceMs = opts?.since?.getTime();
     for (let page = 0; url && page < 50; page++) {
       const d: z.infer<typeof Payouts> = expectShape(Payouts, await http(url), "Kryptex payouts");
+      let stop = false;
       for (const r of d.results) {
+        const at = new Date(num(r.date) * 1000);
+        if (opts?.stopAtId?.(r.txid) || (sinceMs !== undefined && at.getTime() < sinceMs)) {
+          stop = true;
+          break;
+        }
         out.push({
           id: r.txid,
           txid: r.txid,
           coin,
-          at: new Date(num(r.date) * 1000),
+          at,
           amount: num(r.received),
           fee: r.fee === undefined ? 0 : num(r.fee),
           status: r.status,
         });
       }
+      if (stop) break;
       url = d.next;
     }
     return out;

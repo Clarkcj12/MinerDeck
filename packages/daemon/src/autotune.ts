@@ -3,7 +3,7 @@
  * and keep the one with the best *profit per day* at the current price and tariff (not raw
  * efficiency — at cheap power the fastest setting can win). Saves the winner as a new profile.
  */
-import { coinsPerDay, tuneScore, type ClockSettings, type Config } from "@minerdeck/core";
+import { coinsPerDay, heatCredit, tuneScore, type ClockSettings, type Config } from "@minerdeck/core";
 import type { State } from "./state.js";
 
 export interface TuneResult {
@@ -99,11 +99,13 @@ export class Autotune {
         const watts = avg(ws);
         const perHashDay =
           coinsPerDay(1, state.pool.network!, state.local.devFee) * (state.price.quote?.price ?? 0);
+        const rawRate = state.config.electricity.pricePerKwh;
+        const effectiveRate = rawRate - heatCredit(rawRate, state.config.electricity.heating, new Date());
         const r = {
           coreLockMHz: mhz,
           hashrate,
           watts,
-          profitPerDay: tuneScore(hashrate, watts, perHashDay, state.config.electricity.pricePerKwh),
+          profitPerDay: tuneScore(hashrate, watts, perHashDay, effectiveRate),
         };
         p.results.push(r);
         state.log(`tune ${mhz || "stock"} MHz: ${(hashrate / 1e12).toFixed(1)} TH/s @ ${watts.toFixed(0)} W`);

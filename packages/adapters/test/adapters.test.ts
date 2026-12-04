@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import type { HttpGet, Quote } from "@minerdeck/core";
@@ -52,7 +53,8 @@ describe("krig", () => {
 
   it("builds the tuned launch command and turns telemetry off", () => {
     const spec = krig.launch({
-      exePath: "C:\\Mining\\krig-miner-1.8.2\\krig-miner.exe",
+      // Native separators: launch() sets cwd with the host OS's path.dirname.
+      exePath: path.join("Mining", "krig-miner-1.8.2", "krig-miner.exe"),
       pool: { adapter: "kryptex", url: "stratum+ssl://prl.kryptex.network:8048" },
       wallet: WALLET,
       worker: "rtx5070-krig",
@@ -78,6 +80,19 @@ describe("krig", () => {
   it("charges no dev fee on Kryptex and 3% elsewhere", () => {
     expect(krig.devFee({ adapter: "kryptex", url: "" })).toBe(0);
     expect(krig.devFee({ adapter: "herominers", url: "" })).toBe(0.03);
+  });
+
+  it("emits explicit 0 clock offsets to clear previous profile offsets", () => {
+    const spec = krig.launch({
+      exePath: "C:\\Mining\\krig-miner.exe",
+      pool: { adapter: "kryptex", url: "stratum+ssl://prl.kryptex.network:8048" },
+      wallet: WALLET,
+      worker: "rtx5070-krig",
+      coin: "pearl",
+      apiPort: 12000,
+      clocks: { coreOffsetMHz: 0, memOffsetMHz: 0 },
+    });
+    expect(spec.args).toEqual(expect.arrayContaining(["--gpu-coffset", "0", "--gpu-moffset", "0"]));
   });
 });
 
@@ -118,6 +133,21 @@ describe("bzminer", () => {
         apiPort: 0,
       }),
     ).toThrow(/algorithm/);
+  });
+
+  it("preserves multiple GPUs on different PCI buses and matches >bus:dev share rows", () => {
+    const log = [
+      "2026-11-30 04:53:37 INFO: pearl hashrate 240.0th  shares=50",
+      "| >1:0 | GeForce RTX 5070 | 1 | 2 | 3 | 4 | 5 | 170.0w | 61C core |",
+      "|  2:0 | GeForce RTX 4070 | 1 | 2 | 3 | 4 | 5 | 130.0w | 58C core |",
+      "| >1:0 | i0 | 1m09s | 49/1/0 |",
+    ].join("\n");
+    const s = parseBzminerLog(log);
+    expect(s?.gpus).toHaveLength(2);
+    expect(s?.gpus[0]).toMatchObject({ index: 0, name: "GeForce RTX 5070", watts: 170 });
+    expect(s?.gpus[1]).toMatchObject({ index: 1, name: "GeForce RTX 4070", watts: 130 });
+    expect(s?.accepted).toBe(49);
+    expect(s?.rejected).toBe(1);
   });
 });
 
@@ -169,6 +199,14 @@ describe("kryptex", () => {
     expect(p[0]!.amount).toBeGreaterThan(0.9);
     expect(p[0]!.at.getUTCFullYear()).toBe(2026);
     expect(p[0]!.txid).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("stops early when stopAtId matches an already-seen payout", async () => {
+    const all = await kryptex.payouts("pearl", WALLET, http);
+    const secondId = all[1]!.id;
+    const partial = await kryptex.payouts("pearl", WALLET, http, { stopAtId: (id) => id === secondId });
+    expect(partial).toHaveLength(1);
+    expect(partial[0]!.id).toBe(all[0]!.id);
   });
 
   it("refuses coins it doesn't map", async () => {

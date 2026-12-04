@@ -1,6 +1,7 @@
 node_modules/
 dist/
 build/
+release/
 *.tsbuildinfo
 coverage/
 .env
@@ -15,3 +16,6 @@ secrets.json
 Thumbs.db
 desktop.ini
 helper-win/target/
+
+# Test fixtures are recorded miner logs, not runtime logs
+!packages/adapters/test/fixtures/*.log
