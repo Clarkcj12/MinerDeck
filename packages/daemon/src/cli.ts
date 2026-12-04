@@ -5,6 +5,7 @@
  *   minerdeck --demo [--port 8420]          Run simulated demo mode (no GPU/miner/wallet needed)
  *   minerdeck agent [--port 8421]           Run remote rig agent over pinned HTTPS
  *   minerdeck set-password                  Set password hash in secrets.json (for remote access)
+ *   minerdeck metrics-token                 Create/rotate the bearer token for remote /metrics scrapes
  *   minerdeck import-minedash <db> [--coin] Import history & payouts from MineDash SQLite DB
  *   minerdeck schema                        Print minerdeck.json JSON Schema to stdout
  */
@@ -16,6 +17,7 @@ import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { AgentPoller, AgentServer } from "./agent.js";
 import { hashPassword } from "./auth.js";
+import { cmdMetricsToken } from "./metrics-token.js";
 import { Autotune } from "./autotune.js";
 import { Collectors } from "./collectors.js";
 import { startDemo } from "./demo.js";
@@ -383,6 +385,7 @@ async function main(): Promise<void> {
   minerdeck --demo [--port <n>]
   minerdeck agent [--data-dir <dir>] [--port 8421]
   minerdeck set-password [--data-dir <dir>]
+  minerdeck metrics-token [--data-dir <dir>]
   minerdeck import-minedash <minedash.db> [--coin pearl] [--data-dir <dir>]
   minerdeck schema`);
     return;
@@ -407,6 +410,11 @@ async function main(): Promise<void> {
 
   if (args[0] === "set-password") {
     await cmdSetPassword(store);
+    return;
+  }
+
+  if (args[0] === "metrics-token") {
+    await cmdMetricsToken(store);
     return;
   }
 

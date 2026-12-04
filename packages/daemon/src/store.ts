@@ -16,6 +16,8 @@ export interface Secrets {
   agentKey?: string;
   /** Keys for agents this dashboard talks to, by agent name. */
   agents?: Record<string, string>;
+  /** SHA-256 (hex) of the bearer token a remote Prometheus sends to /metrics (`minerdeck metrics-token`). */
+  metricsTokenHash?: string;
   /** Named values referenced from the config, e.g. ntfyTopic. */
   values?: Record<string, string>;
 }

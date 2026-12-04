@@ -11,5 +11,7 @@ export * from "./tls.js";
 export * from "./agent.js";
 export * from "./pairing.js";
 export * from "./server.js";
+export * from "./metrics.js";
+export * from "./version.js";
 export * from "./setup.js";
 export * from "./demo.js";
