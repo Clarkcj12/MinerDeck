@@ -226,6 +226,25 @@ describe("Watchdog", () => {
     expect(msg).not.toContain("°C");
   });
 
+  it("in °F mode, a GPU below the °C limit is left alone (no °F-vs-°C mix-up)", () => {
+    const cfg = testConfig();
+    cfg.tempUnit = "F";
+    const state = new State(cfg);
+    const stop = vi.fn();
+    const restart = vi.fn();
+    const w = new Watchdog({ state, restart, stop, notify: vi.fn(), tuning: () => false, startedAt: 0 });
+    state.local.miner = { miner: "krig", hashrate: 120 * TH, accepted: 5, rejected: 0, stale: 0 };
+    // 84 °C is under the 85 °C limit, but 183 °F would be "over" it if units were mixed.
+    state.local.gpus = [{ index: 0, name: "GPU", watts: 180, tempC: 84 }];
+    for (let t = T; t <= T + 300_000; t += 2_000) {
+      state.local.miner.accepted++;
+      w.tick(t);
+    }
+    expect(stop).not.toHaveBeenCalled();
+    expect(restart).not.toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/thermal/));
+    expect(state.autoStopped).toBe(false);
+  });
+
   it("auto-pauses below break-even and auto-resumes with hysteresis when price recovers", () => {
     const cfg = testConfig();
     cfg.machine.breakevenAutostop = {

@@ -428,7 +428,8 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
 
         <fieldset
           className="drawer-body"
-          disabled={!canEdit}
+          // Locked while saving too, so the save's response can't overwrite edits made meanwhile.
+          disabled={!canEdit || busy}
           style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}
         >
           {tab === "economics" && (

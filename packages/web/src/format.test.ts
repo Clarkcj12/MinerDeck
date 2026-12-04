@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   defaultTempUnit,
   fmtHashrate,
@@ -33,6 +33,20 @@ describe("web formatting helpers", () => {
     expect(defaultTempUnit("en-GB")).toBe("C");
     expect(defaultTempUnit("de-DE")).toBe("C");
     expect(defaultTempUnit("")).toBe("C");
+    expect(defaultTempUnit("en-US-u-ca-gregory")).toBe("F");
+    expect(defaultTempUnit("en-US-posix")).toBe("F");
+    expect(defaultTempUnit("es-US")).toBe("F");
+    expect(defaultTempUnit("en-AU")).toBe("C");
+  });
+
+  describe("with the browser's own language (what the setup wizard uses)", () => {
+    afterEach(() => vi.unstubAllGlobals());
+    it("reads navigator.language", () => {
+      vi.stubGlobal("navigator", { language: "en-US" });
+      expect(defaultTempUnit()).toBe("F");
+      vi.stubGlobal("navigator", { language: "fr-FR" });
+      expect(defaultTempUnit()).toBe("C");
+    });
   });
 
   it("formats numbers and hashrates cleanly", () => {
