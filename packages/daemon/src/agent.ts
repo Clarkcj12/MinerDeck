@@ -132,6 +132,7 @@ export class AgentServer {
         pausedUntil: state.pausedUntil,
         autoStopped: state.autoStopped,
         autoStopReason: state.autoStopReason,
+        userStopped: state.userStopped,
       };
       sendJson(res, 200, payload);
       return;

@@ -28,6 +28,7 @@ import { SetupServer } from "./setup.js";
 import { State } from "./state.js";
 import { Store, type Secrets } from "./store.js";
 import { loadOrCreateAgentCert } from "./tls.js";
+import { AlertChecker } from "./alerts.js";
 import { Watchdog } from "./watchdog.js";
 
 function flagValue(args: string[], flag: string): string | undefined {
@@ -269,6 +270,7 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
     tuning: () => autotune.running,
     startedAt: Date.now(),
   });
+  const alertChecker = new AlertChecker({ state, notify, tuning: () => autotune.running });
 
   const webDistDir = findWebDist();
   const updateAgentKeys = async (keys: Record<string, string>) => {
@@ -303,7 +305,10 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
   collectors.start();
   agents.start();
 
-  const wdTimer = setInterval(() => watchdog.tick(), 2_000);
+  const wdTimer = setInterval(() => {
+    watchdog.tick();
+    alertChecker.tick();
+  }, 2_000);
   let lastRollup = 0;
   const sampleTimer = setInterval(() => {
     const snap = state.snapshot();
