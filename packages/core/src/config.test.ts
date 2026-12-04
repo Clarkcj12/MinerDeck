@@ -32,6 +32,12 @@ describe("parseConfig", () => {
     expect(c.machine.profiles.tuned?.apiPort).toBe(12000);
     expect(c.machine.profiles.tuned?.extraArgs).toEqual([]);
     expect(c.price.adapter).toBe("coinbase");
+    expect(c.tempUnit).toBe("C");
+  });
+
+  it("accepts °C or °F as the temperature display unit, nothing else", () => {
+    expect(parseConfig({ ...minimal, tempUnit: "F" }).tempUnit).toBe("F");
+    expect(() => parseConfig({ ...minimal, tempUnit: "K" })).toThrow();
   });
 
   it("rejects unknown keys (typos shouldn't be silently ignored)", () => {

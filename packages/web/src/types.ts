@@ -122,6 +122,7 @@ export interface DashboardPayload {
   at: number;
   coin: string;
   currency: string;
+  tempUnit?: "C" | "F";
   pricePerKwh: number;
   price: {
     symbol: string;

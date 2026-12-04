@@ -170,6 +170,7 @@ export class State extends EventEmitter {
       at: now.getTime(),
       coin: c.coin,
       currency: c.currency,
+      tempUnit: c.tempUnit,
       pricePerKwh: rate,
       price: this.price.quote,
       priceLive: this.price.live,

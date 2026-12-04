@@ -5,7 +5,7 @@
  *   - thermal protection: step down to fallbackProfile or stop if GPU stays critically hot
  *   - breakeven auto-stop with hysteresis auto-resume when profitability returns
  */
-import { coinsPerDay, heatCredit, powerCostPerDay } from "@minerdeck/core";
+import { coinsPerDay, formatTemp, heatCredit, powerCostPerDay } from "@minerdeck/core";
 import { totalWatts, type State } from "./state.js";
 
 export interface WatchdogDeps {
@@ -140,29 +140,28 @@ export class Watchdog {
     this.hotSince ??= now;
     if (now - this.hotSince < tp.durationSec * 1000) return false;
     this.hotSince = null;
+    const unit = state.config.tempUnit;
+    const hot = formatTemp(maxT, unit);
+    const limit = formatTemp(tp.criticalTempC, unit);
     const fb = tp.fallbackProfile;
     if (fb && fb in state.config.machine.profiles && fb !== state.local.activeProfile) {
       state.log(
-        `thermal protection: GPU ${maxT}°C >= ${tp.criticalTempC}°C — switching to "${state.config.machine.profiles[fb]!.name}"`,
+        `thermal protection: GPU ${hot} >= ${limit} — switching to "${state.config.machine.profiles[fb]!.name}"`,
       );
       this.d.notify?.(
         "Thermal throttle",
-        `GPU hit ${maxT}°C (>= ${tp.criticalTempC}°C). Switched to "${state.config.machine.profiles[fb]!.name}".`,
+        `GPU hit ${hot} (>= ${limit}). Switched to "${state.config.machine.profiles[fb]!.name}".`,
         5,
       );
       this.resetTimers(now);
-      this.d.restart(fb, `thermal protection (${maxT}°C)`);
+      this.d.restart(fb, `thermal protection (${hot})`);
       return true;
     }
     state.autoStopped = true;
-    state.autoStopReason = `thermal protection (${maxT}°C)`;
+    state.autoStopReason = `thermal protection (${hot})`;
     state.resumeProfile = state.local.activeProfile ?? state.config.machine.autostartProfile ?? null;
-    state.log(`thermal protection: GPU ${maxT}°C >= ${tp.criticalTempC}°C — stopping miner`);
-    this.d.notify?.(
-      "Thermal shutdown",
-      `GPU stayed at ${maxT}°C (>= ${tp.criticalTempC}°C). Miner stopped for safety.`,
-      5,
-    );
+    state.log(`thermal protection: GPU ${hot} >= ${limit} — stopping miner`);
+    this.d.notify?.("Thermal shutdown", `GPU stayed at ${hot} (>= ${limit}). Miner stopped for safety.`, 5);
     this.d.stop?.(state.autoStopReason, "thermal");
     return true;
   }

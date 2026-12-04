@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { defaultTempUnit, type TempUnit } from "../format.js";
 
 interface SetupOptions {
   defaultMachineName: string;
@@ -19,6 +20,7 @@ export function SetupWizard({ csrfToken, onComplete }: Props) {
   const [poolAdapter, setPoolAdapter] = useState("kryptex");
   const [wallet, setWallet] = useState("");
   const [pricePerKwh, setPricePerKwh] = useState("0.15");
+  const [tempUnit, setTempUnit] = useState<TempUnit>(() => defaultTempUnit());
   const [heatOn, setHeatOn] = useState(false);
   const [heatFraction, setHeatFraction] = useState("0.35");
   const [minerAdapter, setMinerAdapter] = useState("krig");
@@ -61,6 +63,7 @@ export function SetupWizard({ csrfToken, onComplete }: Props) {
       const config: Record<string, unknown> = {
         version: 1,
         currency: "USD",
+        tempUnit,
         coin,
         wallet: wallet.trim(),
         pool: { adapter: poolAdapter },
@@ -146,6 +149,13 @@ export function SetupWizard({ csrfToken, onComplete }: Props) {
               onChange={(e) => setPricePerKwh(e.target.value)}
               required
             />
+          </label>
+          <label>
+            <span className="label">Temperature unit</span>
+            <select value={tempUnit} onChange={(e) => setTempUnit(e.target.value as TempUnit)}>
+              <option value="F">Fahrenheit (°F)</option>
+              <option value="C">Celsius (°C)</option>
+            </select>
           </label>
           <label>
             <span className="label">Pool</span>

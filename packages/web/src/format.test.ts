@@ -1,11 +1,38 @@
 import { describe, expect, it } from "vitest";
-import { fmtHashrate, fmtNum, fmtPayoutEta, fmtRemaining, fmtTempC, pickHashrateUnit } from "./format.js";
+import {
+  defaultTempUnit,
+  fmtHashrate,
+  fmtNum,
+  fmtPayoutEta,
+  fmtRemaining,
+  fmtTemp,
+  pickHashrateUnit,
+  tempFromInput,
+  tempInputValue,
+} from "./format.js";
 
 describe("web formatting helpers", () => {
-  it("shows GPU temperatures in whole degrees", () => {
-    expect(fmtTempC(71.29)).toBe("71°C");
-    expect(fmtTempC(67)).toBe("67°C");
-    expect(fmtTempC(null)).toBe("–");
+  it("shows GPU temperatures in whole degrees of the chosen unit", () => {
+    expect(fmtTemp(71.29)).toBe("71°C");
+    expect(fmtTemp(71.29, "F")).toBe("160°F");
+    expect(fmtTemp(67, "C")).toBe("67°C");
+    expect(fmtTemp(null, "F")).toBe("–");
+  });
+
+  it("edits °C thresholds in the chosen unit without drift", () => {
+    expect(tempInputValue(85, "F")).toBe(185);
+    expect(tempInputValue(85, "C")).toBe(85);
+    expect(tempInputValue(83.3, "C")).toBe(83.3);
+    expect(tempFromInput(182, "F")).toBe(83.3);
+    expect(tempInputValue(tempFromInput(182, "F"), "F")).toBe(182);
+    expect(tempFromInput(80, "C")).toBe(80);
+  });
+
+  it("suggests °F for US browsers and °C elsewhere", () => {
+    expect(defaultTempUnit("en-US")).toBe("F");
+    expect(defaultTempUnit("en-GB")).toBe("C");
+    expect(defaultTempUnit("de-DE")).toBe("C");
+    expect(defaultTempUnit("")).toBe("C");
   });
 
   it("formats numbers and hashrates cleanly", () => {

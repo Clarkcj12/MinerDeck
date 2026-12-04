@@ -10,7 +10,7 @@ import {
   fmtNum,
   fmtPayoutEta,
   fmtRemaining,
-  fmtTempC,
+  fmtTemp,
   pickHashrateUnit,
 } from "./format.js";
 import type { AuditEntry, AuthStatus, DashboardPayload, HistoryData } from "./types.js";
@@ -265,7 +265,7 @@ export function App() {
           <div className="big">{totLocalWatts > 0 ? `${fmtNum(totLocalWatts, 0)} W` : "--"}</div>
           <div className="small">
             {gpu0?.tempC != null
-              ? `${fmtTempC(gpu0.tempC)}${gpu0.coreMHz ? ` · core ${gpu0.coreMHz} / mem ${gpu0.memMHz ?? "--"} MHz` : ""}`
+              ? `${fmtTemp(gpu0.tempC, data.tempUnit)}${gpu0.coreMHz ? ` · core ${gpu0.coreMHz} / mem ${gpu0.memMHz ?? "--"} MHz` : ""}`
               : "no sensor data"}
           </div>
         </div>
@@ -367,7 +367,7 @@ export function App() {
                     </td>
                     <td>{fmtHashrate(mc.hashrate)}</td>
                     <td>{mc.watts != null ? fmtNum(mc.watts, 0) : "?"}</td>
-                    <td>{fmtTempC(mc.tempC)}</td>
+                    <td>{fmtTemp(mc.tempC, data.tempUnit)}</td>
                     <td>{fmtNum(mc.coinsPerDay, 3)}</td>
                     <td>${fmtNum(mc.revenuePerDay, 2)}</td>
                     <td>{mc.powerCostPerDay != null ? `$${fmtNum(mc.powerCostPerDay, 2)}` : "n/a"}</td>

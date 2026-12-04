@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { tempFromInput, tempInputValue, type TempUnit } from "../format.js";
 
 interface ProfileCfg {
   name: string;
@@ -27,6 +28,7 @@ interface AgentCfg {
 interface MinerDeckConfig {
   version: 1;
   currency: string;
+  tempUnit?: TempUnit;
   coin: string;
   wallet: string;
   pool: { adapter: string };
@@ -95,6 +97,35 @@ function optInt(raw: string): number | undefined {
   if (raw.trim() === "") return undefined;
   const n = Number(raw);
   return Number.isFinite(n) ? Math.round(n) : undefined;
+}
+
+/**
+ * A °C threshold edited in the user's unit. Keeps the typed text as a draft so clearing the field
+ * doesn't write 0 °F (−17.8 °C); only finite numbers are converted and stored.
+ */
+function TempInput({
+  valueC,
+  unit,
+  onChangeC,
+}: {
+  valueC: number;
+  unit: TempUnit;
+  onChangeC: (c: number) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <input
+      type="number"
+      step="any"
+      value={draft ?? String(tempInputValue(valueC, unit))}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        const n = Number(e.target.value);
+        if (e.target.value.trim() !== "" && Number.isFinite(n)) onChangeC(tempFromInput(n, unit));
+      }}
+      onBlur={() => setDraft(null)}
+    />
+  );
 }
 
 export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
@@ -292,6 +323,7 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
       </div>
     );
   }
+  const unit: TempUnit = cfg.tempUnit ?? "C";
 
   const heat = cfg.electricity.heating;
   const profileKeys = Object.keys(cfg.machine.profiles);
@@ -505,16 +537,30 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
           {tab === "guards" && (
             <>
               <div className="section-box">
+                <div className="label">Display</div>
+                <div className="form-grid" style={{ marginTop: 6 }}>
+                  <label>
+                    <span className="small">Temperature unit (dashboard, settings and alerts)</span>
+                    <select
+                      value={unit}
+                      onChange={(e) => setCfg({ ...cfg, tempUnit: e.target.value as TempUnit })}
+                    >
+                      <option value="F">Fahrenheit (°F)</option>
+                      <option value="C">Celsius (°C)</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+              <div className="section-box">
                 <div className="label">Alerts</div>
                 <div className="form-grid" style={{ marginTop: 6 }}>
                   <label>
-                    <span className="small">Max temp alert (°C)</span>
-                    <input
-                      type="number"
-                      value={cfg.alerts.maxTempC}
-                      onChange={(e) =>
-                        setCfg({ ...cfg, alerts: { ...cfg.alerts, maxTempC: Number(e.target.value) } })
-                      }
+                    <span className="small">Max temp alert (°{unit})</span>
+                    <TempInput
+                      key={`max-${unit}`}
+                      valueC={cfg.alerts.maxTempC}
+                      unit={unit}
+                      onChangeC={(c) => setCfg({ ...cfg, alerts: { ...cfg.alerts, maxTempC: c } })}
                     />
                   </label>
                   <label>
@@ -625,19 +671,17 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
                 </label>
                 <div className="form-grid" style={{ marginTop: 8 }}>
                   <label>
-                    <span className="small">Critical temp (°C)</span>
-                    <input
-                      type="number"
-                      value={cfg.machine.thermalProtection.criticalTempC}
-                      onChange={(e) =>
+                    <span className="small">Critical temp (°{unit})</span>
+                    <TempInput
+                      key={`crit-${unit}`}
+                      valueC={cfg.machine.thermalProtection.criticalTempC}
+                      unit={unit}
+                      onChangeC={(c) =>
                         setCfg({
                           ...cfg,
                           machine: {
                             ...cfg.machine,
-                            thermalProtection: {
-                              ...cfg.machine.thermalProtection,
-                              criticalTempC: Number(e.target.value),
-                            },
+                            thermalProtection: { ...cfg.machine.thermalProtection, criticalTempC: c },
                           },
                         })
                       }
