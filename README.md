@@ -14,6 +14,7 @@ No account, no cloud, no telemetry, and no miner binaries bundled.
 - **Keep rigs earning:** watchdog auto-start & stall restarts (hourly cap + alert on give-up), timed Pause/Resume, thermal protection fallback/shutdown, and optional break-even auto-stop with hysteresis auto-resume.
 - **Graceful miner switching & auto-tune:** clean Ctrl+C / SIGINT shutdown so miners restore their own GPU clocks (via a zero-dep Rust Windows helper `minerdeck-ctrlc`), plus profit-based clock-lock auto-tuning.
 - **Multi-rig agents & remote access:** pinned-certificate HTTPS agents (`minerdeck agent`) with per-agent keys, and opt-in remote dashboard access (Tailscale / WireGuard / LAN CIDR allowlist + scrypt password + `HttpOnly; SameSite=Strict` sessions + CSRF/Origin/Host guards).
+- **Prometheus `/metrics`:** zero-dependency scrape endpoint (hashrate, power, temperatures, shares, pool balance, price, profit and alerts per machine and GPU) for farms that already run Prometheus/Grafana. See [Prometheus](#prometheus).
 - **Persistent SQLite ledger (`node:sqlite`):** per-minute samples (auto-rolled up hourly after 90 days), payouts valued at receipt price (with automatic missing-price backfill), Realized Net P&L, overlapping-window pool check, control audit log, and tax CSV export.
 
 ## Quickstart
@@ -44,9 +45,28 @@ minerdeck                                   # dashboard + local collectors + wat
 minerdeck --demo [--port 8420]              # zero-hardware demo mode
 minerdeck agent [--port 8421]               # remote rig agent (pinned HTTPS)
 minerdeck set-password                      # set scrypt password for remote access
+minerdeck metrics-token                     # bearer token for a remote Prometheus
 minerdeck import-minedash <minedash.db>     # import history & payouts from MineDash
 minerdeck schema                            # print minerdeck.json JSON Schema
 ```
+
+### Prometheus
+
+`GET /metrics` serves the Prometheus text format. From the PC running MinerDeck no token is needed:
+
+```yaml
+scrape_configs:
+  - job_name: minerdeck
+    static_configs:
+      - targets: ["127.0.0.1:8420"]
+```
+
+To scrape from another machine, enable remote access with that machine's address in the
+allowlist, run `minerdeck metrics-token`, restart MinerDeck, and add the printed `authorization`
+block to the job. Temperatures are always in °C (`_celsius`), whatever the dashboard shows;
+money is in your configured currency, named by the `currency` label. Values MinerDeck doesn't
+know (no price, pool unreachable, power on pool-only workers) are left out rather than reported
+as 0, and `minerdeck_machine_up` is 0 for a configured rig that has stopped reporting.
 
 ## Development & Contributing
 
