@@ -28,6 +28,8 @@ export interface AgentReport {
   pausedUntil?: number | null;
   autoStopped?: boolean;
   autoStopReason?: string | null;
+  /** The user pressed Stop on that rig (optional: older agents don't report it). */
+  userStopped?: boolean;
   seenAt: number;
 }
 

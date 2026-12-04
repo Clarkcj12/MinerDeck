@@ -28,6 +28,7 @@ import { SetupServer } from "./setup.js";
 import { State } from "./state.js";
 import { Store, type Secrets } from "./store.js";
 import { loadOrCreateAgentCert } from "./tls.js";
+import { AlertChecker } from "./alerts.js";
 import { Watchdog } from "./watchdog.js";
 
 function flagValue(args: string[], flag: string): string | undefined {
@@ -233,7 +234,12 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
   const ops = defaultOps();
   const notifiers = makeNotifiers(cfg, secrets);
   const notify = (title: string, message: string, priority: 3 | 4 | 5) => {
-    for (const n of notifiers) void n.send({ title, message, priority }).catch(() => undefined);
+    for (const n of notifiers)
+      void n
+        .send({ title, message, priority })
+        .catch((e: unknown) =>
+          state.log(`notification failed (${title}): ${e instanceof Error ? e.message : String(e)}`),
+        );
   };
 
   const pm = new ProcessManager({
@@ -269,6 +275,7 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
     tuning: () => autotune.running,
     startedAt: Date.now(),
   });
+  const alertChecker = new AlertChecker({ state, notify, tuning: () => autotune.running });
 
   const webDistDir = findWebDist();
   const updateAgentKeys = async (keys: Record<string, string>) => {
@@ -282,7 +289,7 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
     updateAgentKeys,
     onPaired: (name, url) => {
       ledger.audit("local", "pair:complete", `${name} (${url})`, "ok");
-      void agents.pollAll();
+      void agents.pollAll({ fresh: true });
     },
   });
   const server = new DashboardServer({
@@ -303,7 +310,10 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
   collectors.start();
   agents.start();
 
-  const wdTimer = setInterval(() => watchdog.tick(), 2_000);
+  const wdTimer = setInterval(() => {
+    watchdog.tick();
+    alertChecker.tick();
+  }, 2_000);
   let lastRollup = 0;
   const sampleTimer = setInterval(() => {
     const snap = state.snapshot();

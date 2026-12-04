@@ -5,6 +5,7 @@ export * from "./collectors.js";
 export * from "./ledger.js";
 export * from "./process.js";
 export * from "./watchdog.js";
+export * from "./alerts.js";
 export * from "./autotune.js";
 export * from "./auth.js";
 export * from "./tls.js";
