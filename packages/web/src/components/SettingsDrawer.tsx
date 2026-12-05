@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { tempFromInput, tempInputValue, type TempUnit } from "../format.js";
 
 interface ProfileCfg {
@@ -145,8 +145,19 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
   const [pairErr, setPairErr] = useState("");
   const [copied, setCopied] = useState(false);
 
-  const loadConfig = () =>
-    fetch("/api/config")
+  // A reload (e.g. from the pairing poll) must never land on top of a save: none start while a save
+  // is in flight (they run once it ends), and any that started before the save are discarded.
+  const saving = useRef(false);
+  const reloadAfterSave = useRef(false);
+  const saveEpoch = useRef(0);
+
+  const loadConfig = (): Promise<void> => {
+    if (saving.current) {
+      reloadAfterSave.current = true;
+      return Promise.resolve();
+    }
+    const epoch = saveEpoch.current;
+    return fetch("/api/config")
       .then((r) => (r.ok ? r.json() : null))
       .then(
         (
@@ -157,7 +168,7 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
             canEdit?: boolean;
           } | null,
         ) => {
-          if (!d) return;
+          if (!d || epoch !== saveEpoch.current) return; // a save started since: this is stale
           setCfg(d.config);
           setAgentKeysPresent(d.agentKeysPresent);
           setCanPersist(d.canPersist);
@@ -165,6 +176,7 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
         },
       )
       .catch(() => setIssues(["Failed to load current config"]));
+  };
 
   useEffect(() => {
     void loadConfig();
@@ -236,6 +248,8 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
     setIssues([]);
     setSavedMsg("");
     setBusy(true);
+    saving.current = true;
+    saveEpoch.current++;
     try {
       // Clean optional empty fields so strict Zod validation passes cleanly
       const cleanedProfiles: Record<string, ProfileCfg> = {};
@@ -307,6 +321,11 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
       setIssues(["Could not reach MinerDeck daemon"]);
     } finally {
       setBusy(false);
+      saving.current = false;
+      if (reloadAfterSave.current) {
+        reloadAfterSave.current = false;
+        void loadConfig();
+      }
     }
   };
 
@@ -428,7 +447,8 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
 
         <fieldset
           className="drawer-body"
-          disabled={!canEdit}
+          // Locked while saving too, so the save's response can't overwrite edits made meanwhile.
+          disabled={!canEdit || busy}
           style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}
         >
           {tab === "economics" && (

@@ -34,7 +34,14 @@ export const tempFromInput = (v: number, unit: TempUnit): number => (unit === "F
 export function defaultTempUnit(
   locale: string = typeof navigator === "undefined" ? "" : navigator.language,
 ): TempUnit {
-  return /-US$/i.test(locale) ? "F" : "C";
+  // Region "US" anywhere in the tag, e.g. en-US, es-US, en-US-u-ca-gregory, en-US-posix.
+  let region: string | undefined;
+  try {
+    region = locale ? new Intl.Locale(locale).region : undefined;
+  } catch {
+    region = /(?:^|-)US(?:-|$)/i.exec(locale) ? "US" : undefined; // not a valid BCP 47 tag
+  }
+  return region?.toUpperCase() === "US" ? "F" : "C";
 }
 
 export function fmtNum(x: number | null | undefined, digits = 1): string {
