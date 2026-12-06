@@ -49,6 +49,7 @@ async function writeAtomic(file: string, data: string, secret = false): Promise<
 export class Store {
   readonly configPath: string;
   readonly secretsPath: string;
+  private secretsQueue: Promise<unknown> = Promise.resolve();
 
   constructor(readonly dataDir: string = defaultDataDir()) {
     this.configPath = path.join(dataDir, "minerdeck.json");
@@ -83,11 +84,15 @@ export class Store {
     await writeAtomic(this.secretsPath, JSON.stringify(s, null, 2) + "\n", true);
   }
 
-  /** Read-modify-write helper for secrets. */
-  async updateSecrets(fn: (s: Secrets) => void): Promise<Secrets> {
-    const s = await this.loadSecrets();
-    fn(s);
-    await this.saveSecrets(s);
-    return s;
+  /** Serialized read-modify-write helper for secrets so concurrent writes never clobber. */
+  updateSecrets(fn: (s: Secrets) => void): Promise<Secrets> {
+    const run = this.secretsQueue.then(async () => {
+      const s = await this.loadSecrets();
+      fn(s);
+      await this.saveSecrets(s);
+      return s;
+    });
+    this.secretsQueue = run.catch(() => undefined);
+    return run;
   }
 }

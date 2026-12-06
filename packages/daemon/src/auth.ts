@@ -249,4 +249,12 @@ export class RateLimiter {
     this.hits.set(ip, list);
     return true;
   }
+
+  prune(now = Date.now()): void {
+    for (const [ip, list] of this.hits) {
+      const kept = list.filter((t) => now - t < this.windowMs);
+      if (kept.length) this.hits.set(ip, kept);
+      else this.hits.delete(ip);
+    }
+  }
 }

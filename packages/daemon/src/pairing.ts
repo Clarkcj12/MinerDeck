@@ -47,6 +47,7 @@ export interface PairingStatus {
   name: string | null;
   expiresAt: number | null;
   commands: Array<{ label: string; command: string }>;
+  linuxCommands?: Array<{ label: string; command: string }>;
   pairedUrl: string | null;
 }
 
@@ -152,6 +153,10 @@ function psQuote(s: string): string {
   return `'${s.replace(/'/g, "''")}'`;
 }
 
+function shQuote(s: string): string {
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
 export class PairingManager {
   private server: http.Server | null = null;
   private token: string | null = null;
@@ -170,19 +175,23 @@ export class PairingManager {
 
   status(): PairingStatus {
     const active = Boolean(this.server && this.token && this.expiresAt && Date.now() < this.expiresAt);
-    const commands =
-      active && this.token && this.port
-        ? localAdvertisedHosts().map(({ label, host }) => ({
-            label,
-            command: `irm http://${host}:${this.port}/p/${this.token!.toLowerCase()} | iex`,
-          }))
-        : [];
+    const hosts = active && this.token && this.port ? localAdvertisedHosts() : [];
+    const tokLower = this.token?.toLowerCase() ?? "";
+    const commands = hosts.map(({ label, host }) => ({
+      label,
+      command: `irm http://${host}:${this.port}/p/${tokLower} | iex`,
+    }));
+    const linuxCommands = hosts.map(({ label, host }) => ({
+      label,
+      command: `curl -fsSL http://${host}:${this.port}/sh/${tokLower} | sh`,
+    }));
     return {
       active,
       paired: this.paired,
       name: this.name,
       expiresAt: active ? this.expiresAt : null,
       commands,
+      linuxCommands,
       pairedUrl: this.pairedUrl,
     };
   }
@@ -292,7 +301,7 @@ export class PairingManager {
       "  }",
       "}",
       "if (-not $exePath) {",
-      "  $exePath = Read-Host 'Full path to krig-miner.exe or bzminer.exe'",
+      "  $exePath = (Read-Host 'Full path to krig-miner.exe or bzminer.exe').Trim('\"', \"'\")",
       "  if ($exePath -match 'bzminer') { $minerAdapter = 'bzminer' }",
       "}",
       'Write-Host "Using $minerAdapter at $exePath" -ForegroundColor Green',
@@ -343,6 +352,45 @@ export class PairingManager {
     ].join("\r\n");
   }
 
+  private renderLinuxInstallScript(baseUrl: string): string {
+    const cfg = this.d.state.config;
+    const firstProf = Object.values(cfg.machine.profiles)[0];
+    const poolUrl = firstProf?.pool.url ?? "stratum+ssl://prl.kryptex.network:8048";
+    const rigName = this.name ?? "rig";
+    const cjsHash = this.files.get("minerdeck.cjs")?.sha256.toLowerCase() ?? "";
+    return [
+      "#!/usr/bin/env sh",
+      "set -eu",
+      `printf '\\n=== MinerDeck 1-Command Rig Pairing (%s) ===\\n' ${shQuote(rigName)}`,
+      "command -v node >/dev/null 2>&1 || { echo 'Node.js is required (https://nodejs.org/).'; exit 1; }",
+      'DIR="$HOME/minerdeck"',
+      'mkdir -p "$DIR"',
+      `curl -fsSL ${shQuote(`${baseUrl}/files/minerdeck.cjs`)} -o "$DIR/minerdeck.cjs"`,
+      "ACTUAL=$(sha256sum \"$DIR/minerdeck.cjs\" | awk '{print tolower($1)}')",
+      `if [ "$ACTUAL" != ${shQuote(cjsHash)} ]; then rm -f "$DIR/minerdeck.cjs"; echo 'SHA-256 check failed'; exit 1; fi`,
+      "MINER='krig'",
+      "EXE=$(command -v krig-miner 2>/dev/null || find \"$HOME\" -maxdepth 3 -name 'krig-miner' -type f 2>/dev/null | head -n1 || true)",
+      'if [ -z "$EXE" ]; then',
+      "  EXE=$(command -v bzminer 2>/dev/null || find \"$HOME\" -maxdepth 3 -name 'bzminer' -type f 2>/dev/null | head -n1 || true)",
+      "  [ -n \"$EXE\" ] && MINER='bzminer'",
+      "fi",
+      'if [ -z "$EXE" ]; then',
+      "  printf 'Full path to miner binary (krig-miner / bzminer / lolMiner / rigel): '",
+      "  read -r EXE </dev/tty",
+      "  case \"$EXE\" in *bzminer*) MINER='bzminer';; *lolMiner*) MINER='lolminer';; *rigel*) MINER='rigel';; esac",
+      "fi",
+      `INIT_JSON=$(node "$DIR/minerdeck.cjs" agent --init --name ${shQuote(rigName)} --coin ${shQuote(cfg.coin)} --wallet ${shQuote(cfg.wallet)} --pool ${shQuote(cfg.pool.adapter)} --pool-url ${shQuote(poolUrl)} --miner "$MINER" --exe "$EXE" --price-per-kwh ${String(cfg.electricity.pricePerKwh)})`,
+      "MY_HOST=$(ip -4 addr show 2>/dev/null | awk '/inet 100\\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\\./ {sub(/\\/.*/,\"\",$2); print $2; exit}')",
+      "if [ -z \"$MY_HOST\" ]; then MY_HOST=$(hostname -I 2>/dev/null | awk '{print $1}'); fi",
+      'if [ -z "$MY_HOST" ]; then MY_HOST=$(hostname); fi',
+      'PAYLOAD=$(node -e "const d=JSON.parse(process.argv[1]); console.log(JSON.stringify({name:d.name,url:\'https://\'+process.argv[2]+\':8421\',certFingerprint:d.fingerprint256,agentKey:d.agentKey}))" "$INIT_JSON" "$MY_HOST")',
+      `curl -fsSL -X POST -H 'Content-Type: application/json' -d "$PAYLOAD" ${shQuote(`${baseUrl}/complete`)} >/dev/null`,
+      "echo \"Paired as https://$MY_HOST:8421! Starting agent (tip: run 'node $DIR/minerdeck.cjs install-service --agent' for systemd autostart)...\"",
+      'exec node "$DIR/minerdeck.cjs" agent',
+      "",
+    ].join("\n");
+  }
+
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const remoteIp = req.socket.remoteAddress ?? "";
     if (!isLoopbackIp(remoteIp) && !ipInCidrs(remoteIp, PAIR_CIDRS)) {
@@ -355,10 +403,11 @@ export class PairingManager {
     }
 
     const pathname = (req.url ?? "/").split("?")[0]!;
-    // Accept short `/p/<code>` (install script) and `/pair/<code>/<subpath>` (case-insensitive, hyphens optional)
+    // Accept short `/p/<code>` (Windows PS), `/sh/<code>` (Linux sh), and `/pair/<code>/<subpath>`
     const shortMatch = pathname.match(/^\/p\/([^/]+)\/?$/);
+    const shMatch = pathname.match(/^\/sh\/([^/]+)\/?$/);
     const fullMatch = pathname.match(/^\/pair\/([^/]+)\/(.+)$/);
-    const provided = shortMatch?.[1] ?? fullMatch?.[1] ?? null;
+    const provided = shortMatch?.[1] ?? shMatch?.[1] ?? fullMatch?.[1] ?? null;
     // Stray requests (favicon, port probes) aren't guesses: don't let them cancel pairing.
     if (!provided) {
       sendText(res, 404, "not found");
@@ -381,12 +430,17 @@ export class PairingManager {
       return;
     }
 
-    const sub = shortMatch ? "install.ps1" : fullMatch![2]!;
+    const sub = shortMatch ? "install.ps1" : shMatch ? "install.sh" : fullMatch![2]!;
     const hostHdr = req.headers.host ?? `127.0.0.1:${this.port}`;
     const baseUrl = `http://${hostHdr}/pair/${this.token.toLowerCase()}`;
 
     if (req.method === "GET" && sub === "install.ps1") {
       sendText(res, 200, this.renderInstallScript(baseUrl));
+      return;
+    }
+
+    if (req.method === "GET" && sub === "install.sh") {
+      sendText(res, 200, this.renderLinuxInstallScript(baseUrl), "text/x-shellscript; charset=utf-8");
       return;
     }
 

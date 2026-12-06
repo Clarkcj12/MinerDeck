@@ -5,6 +5,7 @@
  */
 import { miners } from "@minerdeck/adapters";
 import { parseConfig, type Config } from "@minerdeck/core";
+import { AlertEvaluator } from "./alerts.js";
 import { Autotune } from "./autotune.js";
 import { Ledger } from "./ledger.js";
 import { ProcessManager, type ProcessOps, type ProcInfo } from "./process.js";
@@ -106,6 +107,7 @@ export async function startDemo(opts: { port?: number; webDistDir?: string } = {
     saveConfig: async () => {},
     sleep: async () => {},
   });
+  const alertEval = new AlertEvaluator({ state });
 
   // Seed realistic pool, price, 24h sample history, and 5 payouts
   const nowMs = Date.now();
@@ -246,6 +248,7 @@ export async function startDemo(opts: { port?: number; webDistDir?: string } = {
           name: "NVIDIA GeForce RTX 5070 (Demo)",
           watts: Number((baseW + jitter * 0.7).toFixed(1)),
           tempC: prof === "stock" ? 67 : 58,
+          fanPct: prof === "stock" ? 62 : 48,
           coreMHz: prof === "stock" ? 2835 : 2692,
           memMHz: 405,
           utilPct: 100,
@@ -286,6 +289,7 @@ export async function startDemo(opts: { port?: number; webDistDir?: string } = {
       busy: null,
       seenAt: now,
     });
+    alertEval.tick(now);
     state.changed();
   };
 
@@ -299,6 +303,10 @@ export async function startDemo(opts: { port?: number; webDistDir?: string } = {
     processManager: pm,
     autotune,
     getSecrets: () => ({}),
+    sendTestNotification: async () => {
+      state.log("test notification sent (demo mode)");
+      return "test alert simulated (demo mode)";
+    },
     ...(opts.webDistDir ? { webDistDir: opts.webDistDir } : {}),
   });
   const port = await server.listen(opts.port ?? 8420, "127.0.0.1");

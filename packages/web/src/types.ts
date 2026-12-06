@@ -12,9 +12,12 @@ export interface GpuReading {
   name: string;
   watts: number | null;
   tempC: number | null;
+  memTempC?: number | null;
+  fanPct?: number | null;
   coreMHz?: number | null;
   memMHz?: number | null;
   utilPct?: number | null;
+  vendor?: "nvidia" | "amd" | "intel" | "unknown";
 }
 
 export interface MinerStats {
@@ -24,6 +27,7 @@ export interface MinerStats {
   accepted: number;
   rejected: number;
   stale: number;
+  devices?: Array<{ index: number; name?: string; hashrate: number; pci?: string }>;
 }
 
 export interface MachineView {
@@ -89,14 +93,33 @@ export interface PoolAudit {
   exact: boolean;
 }
 
+export interface TuneResult {
+  coreLockMHz: number;
+  powerLimitW?: number;
+  memLockMHz?: number;
+  hashrate: number;
+  watts: number;
+  profitPerDay: number;
+}
+
 export interface TuneProgress {
   running: boolean;
   step: number;
   steps: number;
   current: number | null;
-  best: { coreLockMHz: number; hashrate: number; watts: number; profitPerDay: number } | null;
+  currentPowerLimitW?: number | null;
+  currentMemLockMHz?: number | null;
+  best: TuneResult | null;
   savedAs: string | null;
   error: string | null;
+  cancelled?: boolean;
+}
+
+export interface TuneRunSummary {
+  at: number;
+  profile: string;
+  best: TuneResult;
+  savedAs: string;
 }
 
 export interface AgentView {
@@ -108,6 +131,8 @@ export interface AgentView {
   pausedUntil: number | null;
   autoStopped: boolean;
   autoStopReason: string | null;
+  tune?: TuneProgress | null;
+  alerts?: string[];
 }
 
 export interface AuditEntry {
@@ -116,6 +141,12 @@ export interface AuditEntry {
   action: string;
   detail: string;
   result: string;
+}
+
+export interface HistoryPoint {
+  t: number;
+  hashrate: number;
+  watts: number | null;
 }
 
 export interface DashboardPayload {
@@ -171,7 +202,8 @@ export interface DashboardPayload {
     };
   };
   agents: AgentView[];
-  history: Array<{ t: number; hashrate: number; watts: number | null }>;
+  history?: HistoryPoint[];
+  historyPoint?: HistoryPoint | null;
   alerts: string[];
   events: Array<{ at: number; text: string }>;
   busy: string | null;
@@ -181,6 +213,7 @@ export interface DashboardPayload {
   pausedUntil: number | null;
   pauseReason: string | null;
   tune: TuneProgress | null;
+  tuneHistory?: TuneRunSummary[];
   ledger: Record<"today" | "month" | "year" | "all", PeriodTotal>;
   payouts: PayoutRow[];
   audit: PoolAudit;
@@ -193,4 +226,12 @@ export interface DashboardPayload {
   };
 }
 
-export type HistoryData = Record<string, Array<{ t: number; hashrate: number; watts: number | null }>>;
+export interface LedgerChartPoint {
+  t: number;
+  hashrate: number;
+  watts: number | null;
+  price?: number | null;
+  coinsPerDay?: number | null;
+}
+
+export type HistoryData = Record<string, LedgerChartPoint[]>;

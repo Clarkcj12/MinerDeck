@@ -2,15 +2,24 @@
  * Watchdog & safety guards:
  *   - auto-start at boot and restart dead/stalled miners (with hourly cap)
  *   - timed pause auto-resume when `state.pausedUntil` expires
+ *   - scheduled quiet/peak profile switching or auto-pausing
  *   - thermal protection: step down to fallbackProfile or stop if GPU stays critically hot
  *   - breakeven auto-stop with hysteresis auto-resume when profitability returns
  */
-import { coinsPerDay, formatTemp, heatCredit, powerCostPerDay } from "@minerdeck/core";
+import {
+  activeSchedule,
+  coinsPerDay,
+  effectiveTariff,
+  formatFiat,
+  formatTemp,
+  heatCredit,
+  powerCostPerDay,
+} from "@minerdeck/core";
 import { totalWatts, type State } from "./state.js";
 
 export interface WatchdogDeps {
   state: State;
-  restart: (profile: string, reason: string) => void;
+  restart: (profile: string, reason: string, actor?: string) => void;
   stop?: (reason: string, actor: string) => void;
   notify?: (title: string, message: string, priority: 3 | 4 | 5) => void;
   tuning: () => boolean;
@@ -23,9 +32,12 @@ export class Watchdog {
   private lastAccepted: number | null = null;
   private acceptedAt: number;
   private restarts: number[] = [];
+  private gaveUpNotified = false;
   private hotSince: number | null = null;
   private belowSince: number | null = null;
   private aboveSince: number | null = null;
+  private activeScheduleName: string | null = null;
+  private preScheduleProfile: string | null = null;
   private lastSample: { hashrate: number; watts: number; devFee: number } | null = null;
 
   constructor(private d: WatchdogDeps) {
@@ -51,6 +63,7 @@ export class Watchdog {
 
     if (this.checkPause(now)) return;
     if (this.checkThermal(now)) return;
+    if (this.checkSchedule(now)) return;
     if (this.checkBreakeven(now)) return;
 
     const cfg = state.config.machine.watchdog;
@@ -85,20 +98,27 @@ export class Watchdog {
         reason = `no accepted share in ${cfg.noShareMinutes} min`;
       }
     }
-    if (!reason) return;
+    if (!reason) {
+      this.gaveUpNotified = false;
+      return;
+    }
 
     this.restarts = this.restarts.filter((t) => now - t < 3_600_000);
     if (this.restarts.length >= cfg.maxRestartsPerHour) {
-      state.log(
-        `watchdog: ${reason}, but it already restarted ${this.restarts.length}× this hour — leaving it`,
-      );
-      this.d.notify?.(
-        "Miner keeps failing",
-        `${reason}. Watchdog gave up after ${this.restarts.length} restarts this hour.`,
-        5,
-      );
+      if (!this.gaveUpNotified) {
+        this.gaveUpNotified = true;
+        state.log(
+          `watchdog: ${reason}, but it already restarted ${this.restarts.length}× this hour — leaving it`,
+        );
+        this.d.notify?.(
+          "Miner keeps failing",
+          `${reason}. Watchdog gave up after ${this.restarts.length} restarts this hour.`,
+          5,
+        );
+      }
       return;
     }
+    this.gaveUpNotified = false;
     this.restarts.push(now);
     this.resetTimers(now);
     state.log(`watchdog: ${reason} — starting "${state.config.machine.profiles[profile]!.name}"`);
@@ -106,7 +126,7 @@ export class Watchdog {
     if (reason !== "no miner running" || now - this.d.startedAt > 600_000) {
       this.d.notify?.("Miner restarted", `Watchdog: ${reason}.`, 4);
     }
-    this.d.restart(profile, reason);
+    this.d.restart(profile, reason, "watchdog");
   }
 
   private checkPause(now: number): boolean {
@@ -118,7 +138,7 @@ export class Watchdog {
     if (profile && profile in state.config.machine.profiles) {
       this.resetTimers(now);
       state.log(`pause ended — resuming "${state.config.machine.profiles[profile]!.name}"`);
-      this.d.restart(profile, "pause ended");
+      this.d.restart(profile, "pause ended", "watchdog");
       return true;
     }
     return false;
@@ -154,7 +174,7 @@ export class Watchdog {
         5,
       );
       this.resetTimers(now);
-      this.d.restart(fb, `thermal protection (${hot})`);
+      this.d.restart(fb, `thermal protection (${hot})`, "thermal");
       return true;
     }
     state.autoStopped = true;
@@ -166,6 +186,87 @@ export class Watchdog {
     return true;
   }
 
+  private checkSchedule(now: number): boolean {
+    const { state } = this.d;
+    const schedules = state.config.machine.schedules;
+    if (
+      !schedules?.length ||
+      state.busy ||
+      this.d.tuning() ||
+      state.userStopped ||
+      state.pausedUntil != null
+    ) {
+      return false;
+    }
+    const profiles = state.config.machine.profiles;
+    const rule = activeSchedule(schedules, new Date(now));
+    if (rule) {
+      const ruleIdx = schedules.indexOf(rule);
+      const ruleKey = `${ruleIdx}:${rule.name}:${rule.action}:${rule.profile ?? ""}`;
+      if (this.activeScheduleName === ruleKey) return false;
+      this.activeScheduleName = ruleKey;
+      if (rule.action === "pause") {
+        if (!state.autoStopped) {
+          state.resumeProfile = state.local.activeProfile ?? state.config.machine.autostartProfile ?? null;
+          state.autoStopped = true;
+          state.autoStopReason = `schedule: ${rule.name}`;
+          state.log(`schedule "${rule.name}" active — pausing miner`);
+          this.d.stop?.(state.autoStopReason, "schedule");
+          return true;
+        }
+        return false;
+      }
+      if (
+        rule.action === "profile" &&
+        rule.profile &&
+        Object.hasOwn(profiles, rule.profile) &&
+        state.local.activeProfile !== rule.profile
+      ) {
+        this.preScheduleProfile ??=
+          state.local.activeProfile ?? state.config.machine.autostartProfile ?? null;
+        state.autoStopped = false;
+        state.autoStopReason = null;
+        this.resetTimers(now);
+        state.log(`schedule "${rule.name}" active — switching to "${profiles[rule.profile]!.name}"`);
+        this.d.restart(rule.profile, `schedule: ${rule.name}`, "schedule");
+        return true;
+      }
+      return false;
+    }
+
+    // No schedule active: restore if we paused or switched for a schedule.
+    if (this.activeScheduleName != null) {
+      const prevName = this.activeScheduleName.split(":")[1] ?? this.activeScheduleName;
+      this.activeScheduleName = null;
+      if (state.autoStopped && state.autoStopReason?.startsWith("schedule:")) {
+        const profile = state.resumeProfile ?? state.config.machine.autostartProfile;
+        state.autoStopped = false;
+        state.autoStopReason = null;
+        if (profile && Object.hasOwn(profiles, profile)) {
+          this.resetTimers(now);
+          state.log(`schedule "${prevName}" ended — resuming "${profiles[profile]!.name}"`);
+          this.d.restart(profile, `schedule "${prevName}" ended`, "schedule");
+          return true;
+        }
+      } else if (
+        this.preScheduleProfile &&
+        Object.hasOwn(profiles, this.preScheduleProfile) &&
+        state.local.activeProfile !== this.preScheduleProfile
+      ) {
+        const restore = this.preScheduleProfile;
+        this.preScheduleProfile = null;
+        this.resetTimers(now);
+        state.log(
+          `schedule "${prevName}" ended — restoring "${state.config.machine.profiles[restore]!.name}"`,
+        );
+        this.d.restart(restore, `schedule "${prevName}" ended`, "schedule");
+        return true;
+      }
+      this.preScheduleProfile = null;
+    }
+    return false;
+  }
+
   private checkBreakeven(now: number): boolean {
     const { state } = this.d;
     const ba = state.config.machine.breakevenAutostop;
@@ -174,10 +275,12 @@ export class Watchdog {
     const price = state.price.quote?.price ?? 0;
     if (!net || !(price > 0)) return false;
 
-    const rate = state.config.electricity.pricePerKwh;
+    const atDate = new Date(now);
+    const rate = effectiveTariff(state.config.electricity, atDate);
     const effRate = ba.includeHeating
-      ? rate - heatCredit(rate, state.config.electricity.heating, new Date(now))
+      ? rate - heatCredit(rate, state.config.electricity.heating, atDate)
       : rate;
+    const cur = state.config.currency;
 
     if (
       !state.userStopped &&
@@ -197,10 +300,12 @@ export class Watchdog {
           state.resumeProfile = state.local.activeProfile;
           state.autoStopped = true;
           state.autoStopReason = "below break-even";
-          state.log(`price $${price.toFixed(3)} below break-even $${be.toFixed(3)} — pausing`);
+          const pxStr = formatFiat(price, cur, 3);
+          const beStr = formatFiat(be, cur, 3);
+          state.log(`price ${pxStr} below break-even ${beStr} — pausing`);
           this.d.notify?.(
             "Mining auto-paused",
-            `Price $${price.toFixed(3)} is below break-even $${be.toFixed(3)}. Will auto-resume when profitable.`,
+            `Price ${pxStr} is below break-even ${beStr}. Will auto-resume when profitable.`,
             4,
           );
           this.d.stop?.("below break-even", "breakeven");
@@ -226,13 +331,14 @@ export class Watchdog {
           state.autoStopReason = null;
           if (profile && profile in state.config.machine.profiles) {
             this.resetTimers(now);
-            state.log(`price $${price.toFixed(3)} recovered above break-even — resuming`);
+            const pxStr = formatFiat(price, cur, 3);
+            state.log(`price ${pxStr} recovered above break-even — resuming`);
             this.d.notify?.(
               "Mining resumed",
-              `Price $${price.toFixed(3)} recovered above break-even. Resuming "${state.config.machine.profiles[profile]!.name}".`,
+              `Price ${pxStr} recovered above break-even. Resuming "${state.config.machine.profiles[profile]!.name}".`,
               3,
             );
-            this.d.restart(profile, "break-even recovered");
+            this.d.restart(profile, "break-even recovered", "breakeven");
             return true;
           }
         }

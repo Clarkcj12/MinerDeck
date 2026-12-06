@@ -122,6 +122,8 @@ export interface PriceAdapter {
 export interface GpuSensor {
   id: string;
   read(): Promise<GpuReading[]>;
+  /** Optional cleanup hook for streaming sensors (e.g. persistent nvidia-smi -l). */
+  stop?(): void;
 }
 
 export interface Notification {

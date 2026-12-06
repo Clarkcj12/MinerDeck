@@ -4,6 +4,7 @@
  * Attribution rule: earnings are always computed per machine/worker from *its own* hashrate.
  * Never split an account total across machines — account totals mix every worker.
  */
+import type { ScheduleRule, TouRule } from "./config.js";
 import type { NetworkStats } from "./types.js";
 
 const SECONDS_PER_DAY = 86_400;
@@ -174,6 +175,72 @@ const UNITS: Array<[number, string]> = [
   [1e6, "MH/s"],
   [1e3, "kH/s"],
 ];
+
+/** True when `at` (local time) falls inside a day/hour window (supports overnight wraparound). */
+export function matchesTimeWindow(
+  rule: { days?: number[] | undefined; startHour: number; endHour: number },
+  at: Date,
+): boolean {
+  const hr = at.getHours();
+  const day = at.getDay();
+  if (rule.startHour < rule.endHour) {
+    if (rule.days?.length && !rule.days.includes(day)) return false;
+    return hr >= rule.startHour && hr < rule.endHour;
+  }
+  // Overnight window (e.g. 22 -> 6): matches [startHour..23] on `day`, or [0..endHour-1] when yesterday was in `days`.
+  if (hr >= rule.startHour) {
+    return !rule.days?.length || rule.days.includes(day);
+  }
+  if (hr < rule.endHour) {
+    const yesterday = (day + 6) % 7;
+    return !rule.days?.length || rule.days.includes(yesterday);
+  }
+  return false;
+}
+
+/** Active electricity tariff ($/kWh) at `at`, honoring optional Time-of-Use rules. */
+export function effectiveTariff(
+  electricity: { pricePerKwh: number; tou?: TouRule[] | undefined },
+  at: Date = new Date(),
+): number {
+  if (electricity.tou?.length) {
+    for (const rule of electricity.tou) {
+      if (matchesTimeWindow(rule, at)) return rule.pricePerKwh;
+    }
+  }
+  return electricity.pricePerKwh;
+}
+
+/** First matching mining schedule rule at `at`, or null if none active. */
+export function activeSchedule(
+  schedules: readonly ScheduleRule[] | undefined,
+  at: Date = new Date(),
+): ScheduleRule | null {
+  if (!schedules?.length) return null;
+  for (const rule of schedules) {
+    if (matchesTimeWindow(rule, at)) return rule;
+  }
+  return null;
+}
+
+const CURRENCY_SYMBOLS: Record<string, string> = {
+  USD: "$",
+  EUR: "€",
+  GBP: "£",
+  CAD: "CA$",
+  AUD: "A$",
+  JPY: "¥",
+  CHF: "CHF ",
+};
+
+/** Compact fiat formatting respecting configured ISO currency code. */
+export function formatFiat(amount: number, currency = "USD", digits = 2): string {
+  const code = currency.toUpperCase();
+  const sym = CURRENCY_SYMBOLS[code];
+  const sign = amount < 0 ? "-" : "";
+  const abs = Math.abs(amount).toFixed(digits);
+  return sym ? `${sign}${sym}${abs}` : `${sign}${abs} ${code}`;
+}
 
 /** "121.6 TH/s" style formatting for display. */
 export function formatHashrate(hs: number, digits = 1): string {

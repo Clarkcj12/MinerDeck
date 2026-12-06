@@ -256,7 +256,11 @@ export class ProcessManager {
         : `switching to "${this.config.machine.profiles[action.start]!.name}"`;
     state.busy = label;
     const isSystem =
-      actor === "watchdog" || actor === "autotune" || actor === "thermal" || actor === "breakeven";
+      actor === "watchdog" ||
+      actor === "autotune" ||
+      actor === "thermal" ||
+      actor === "breakeven" ||
+      actor === "schedule";
     if (!isSystem) {
       state.userStopped = action === "stop";
       state.autoStopped = false;

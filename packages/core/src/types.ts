@@ -31,6 +31,8 @@ export interface GpuReading {
   name: string;
   watts: number | null;
   tempC: number | null;
+  memTempC?: number | null;
+  fanPct?: number | null;
   coreMHz?: number | null;
   memMHz?: number | null;
   utilPct?: number | null;

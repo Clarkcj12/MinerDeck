@@ -24,3 +24,21 @@ include upgrade steps (for example config migrations).
 - Temperature unit setting (`tempUnit`: `"C"` or `"F"`, default `"C"`; the setup wizard suggests °F for US browsers). Temperatures are still stored and compared in °C; the dashboard, settings inputs and thermal notifications show the chosen unit in whole degrees.
 - `helper-win`: zero-dependency Rust Windows helper (`minerdeck-ctrlc`) supporting `launch`, graceful `stop`, and fast Win32 `list` via `CreateToolhelp32Snapshot`.
 - `docs/ADAPTERS.md`: how to write and test an adapter.
+- Alerts evaluator (`AlertEvaluator`) enforcing `maxTempC`, `hashrateDropPct`, `workerOfflineMinutes`, and `priceMovePct` with cooldowns, profile-change baseline resets, and `POST /api/alerts/test` test notifications.
+- Time-of-Use (TOU) electricity tariff windows (`electricity.tou`) and scheduled quiet/peak mining rules (`machine.schedules`).
+- Additional built-in adapters: `lolminer` and `rigel` miners, `twominers` pool, `coingecko` REST prices, `amd-smi` ROCm GPU sensor, NVIDIA fan speed %, and generic/Discord/Slack webhooks + Telegram notifiers.
+- Multi-GPU UI breakdown, currency-aware fiat formatting, History chart metric switcher (Hashrate / Power / Est. Profit), cancellable multi-parameter Autotune (24-combo cap), Fleet pause/resume controls, Koinly & CoinTracker tax CSV formats, streamed SQLite hot backup (`GET /api/backup/ledger.db`), Linux 1-command pairing (`/sh/<code>`), and native service installer (`minerdeck install-service` / `uninstall-service`).
+
+### Changed
+
+- Switched `nvidia-smi` polling to a persistent streaming `nvidia-smi -l 2` child process with exponential backoff.
+- Switched subsequent SSE frames on `/api/events` to incremental `historyPoint` deltas (initial connect still sends full `history`), and refactored `LineChart` to zero-redraw DOM hover crosshairs with `ResizeObserver` and binary search.
+- Added keep-alive `PinnedAgentPool` (with per-socket `secureConnect` fingerprint pinning, handshake timeout, and IPv6 bracket handling), SQLite statement caching, transactional batch inserts, single-scan `totals()`, and ETag/gzip static caching.
+
+### Fixed
+
+- Watchdog no longer floods notifications every 2 seconds after reaching `maxRestartsPerHour`.
+- Settings drawer now properly clears `autostartProfile` and `thermalProtection.fallbackProfile` (including on profile deletion), and validates known pool/price/miner adapter IDs before saving.
+- Live settings updates now propagate to `syncPayouts`, notifiers, and pool/price adapters without restarting the daemon.
+- Restricted `POST /api/pair/cancel` to localhost, redacted remote `/api/pair/status` commands, pruned `RateLimiter` buckets, neutralized CSV formula injection, serialized `Store.updateSecrets`, and stopped `rollupOldSamples` from rewriting partial hours.
+- Hardened `loadOrCreateAgentCert` to only generate new certificates on `ENOENT` (never silently rotating pinned certs on transient read errors).

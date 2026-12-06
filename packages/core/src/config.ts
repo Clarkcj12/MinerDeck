@@ -70,6 +70,30 @@ export const WatchdogSchema = z
   })
   .strict();
 
+export const TouRuleSchema = z
+  .object({
+    /** Optional days of week (0 = Sun … 6 = Sat). Omit for every day. */
+    days: z.array(z.number().int().min(0).max(6)).max(7).optional(),
+    /** Start hour in local time (0–23, inclusive). */
+    startHour: z.number().int().min(0).max(23),
+    /** End hour in local time (1–24, exclusive; may be < startHour for overnight windows). */
+    endHour: z.number().int().min(1).max(24),
+    pricePerKwh: z.number().min(0).max(5),
+  })
+  .strict();
+
+export const ScheduleRuleSchema = z
+  .object({
+    name: z.string().min(1).max(80),
+    /** Optional days of week (0 = Sun … 6 = Sat). Omit for every day. */
+    days: z.array(z.number().int().min(0).max(6)).max(7).optional(),
+    startHour: z.number().int().min(0).max(23),
+    endHour: z.number().int().min(1).max(24),
+    action: z.enum(["pause", "profile"]),
+    profile: z.string().optional(),
+  })
+  .strict();
+
 export const ConfigSchema = z
   .object({
     $schema: z.string().optional(),
@@ -98,6 +122,8 @@ export const ConfigSchema = z
           })
           .strict()
           .optional(),
+        /** Optional Time-of-Use tariff windows (first matching rule overrides pricePerKwh). */
+        tou: z.array(TouRuleSchema).max(24).optional(),
       })
       .strict(),
     server: z
@@ -126,6 +152,7 @@ export const ConfigSchema = z
         watchdog: WatchdogSchema.default(WatchdogSchema.parse({})),
         thermalProtection: ThermalProtectionSchema.default(ThermalProtectionSchema.parse({})),
         breakevenAutostop: BreakevenAutostopSchema.default(BreakevenAutostopSchema.parse({})),
+        schedules: z.array(ScheduleRuleSchema).max(24).default([]),
       })
       .strict(),
     /** Other rigs running `minerdeck agent`. Keys live in secrets.json under agents.<name>. */
@@ -155,6 +182,23 @@ export const ConfigSchema = z
               topicSecret: z.string().default("ntfyTopic"),
             })
             .strict(),
+          z
+            .object({
+              type: z.literal("webhook"),
+              format: z.enum(["generic", "discord", "slack"]).default("generic"),
+              /** secrets.json key holding the webhook URL. */
+              urlSecret: z.string().default("webhookUrl"),
+            })
+            .strict(),
+          z
+            .object({
+              type: z.literal("telegram"),
+              /** secrets.json key holding the bot token. */
+              botTokenSecret: z.string().default("telegramBotToken"),
+              /** secrets.json key holding the target chat id. */
+              chatIdSecret: z.string().default("telegramChatId"),
+            })
+            .strict(),
         ]),
       )
       .default([]),
@@ -174,6 +218,10 @@ export const ConfigSchema = z
           .min(2)
           .max(12)
           .default([0, 2400, 2250, 2100, 1950, 1800]),
+        /** Optional power limits (W) to sweep alongside core clocks. */
+        powerLimitW: z.array(z.number().int().min(0).max(1000)).max(6).optional(),
+        /** Optional memory locks (MHz) to sweep alongside core clocks. */
+        memLockMHz: z.array(z.number().int().min(0).max(30_000)).max(6).optional(),
         warmupSec: z.number().int().min(10).default(60),
         measureSec: z.number().int().min(30).default(150),
       })
@@ -182,7 +230,8 @@ export const ConfigSchema = z
   })
   .strict()
   .superRefine((c, ctx) => {
-    if (c.machine.autostartProfile && !(c.machine.autostartProfile in c.machine.profiles)) {
+    const isValid = (key: string) => Object.hasOwn(c.machine.profiles, key);
+    if (c.machine.autostartProfile && !isValid(c.machine.autostartProfile)) {
       ctx.addIssue({
         code: "custom",
         path: ["machine", "autostartProfile"],
@@ -190,12 +239,25 @@ export const ConfigSchema = z
       });
     }
     const fb = c.machine.thermalProtection.fallbackProfile;
-    if (fb && !(fb in c.machine.profiles)) {
+    if (fb && !isValid(fb)) {
       ctx.addIssue({
         code: "custom",
         path: ["machine", "thermalProtection", "fallbackProfile"],
         message: `no profile named "${fb}"`,
       });
+    }
+    for (const [idx, s] of c.machine.schedules.entries()) {
+      if (s.action === "profile") {
+        if (!s.profile || !isValid(s.profile)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["machine", "schedules", idx, "profile"],
+            message: s.profile
+              ? `no profile named "${s.profile}"`
+              : "profile is required when action is profile",
+          });
+        }
+      }
     }
   });
 
@@ -204,6 +266,8 @@ export type Profile = z.infer<typeof ProfileSchema>;
 export type WatchdogConfig = z.infer<typeof WatchdogSchema>;
 export type ThermalProtectionConfig = z.infer<typeof ThermalProtectionSchema>;
 export type BreakevenAutostopConfig = z.infer<typeof BreakevenAutostopSchema>;
+export type TouRule = z.infer<typeof TouRuleSchema>;
+export type ScheduleRule = z.infer<typeof ScheduleRuleSchema>;
 
 export class ConfigError extends Error {
   constructor(public readonly issues: string[]) {

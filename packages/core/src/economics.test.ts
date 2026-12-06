@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  activeSchedule,
   breakEvenPrice,
   coinsPerDay,
+  effectiveTariff,
+  formatFiat,
   formatHashrate,
   heatCredit,
   estimatePayout,
@@ -148,5 +151,33 @@ describe("helpers", () => {
     expect(formatHashrate(121.6 * TH)).toBe("121.6 TH/s");
     expect(formatHashrate(97.5e18)).toBe("97.5 EH/s");
     expect(formatHashrate(500)).toBe("500.0 H/s");
+  });
+
+  it("evaluates daytime and overnight Time-of-Use electricity tariffs and schedules", () => {
+    const elec = {
+      pricePerKwh: 0.15,
+      tou: [
+        { days: [1, 2, 3, 4, 5], startHour: 16, endHour: 21, pricePerKwh: 0.35 },
+        { startHour: 22, endHour: 6, pricePerKwh: 0.08 },
+      ],
+    };
+    // Wednesday 17:00 -> peak
+    expect(effectiveTariff(elec, new Date(2026, 5, 10, 17, 0))).toBe(0.35);
+    // Saturday 17:00 -> base (weekday-only peak rule doesn't match)
+    expect(effectiveTariff(elec, new Date(2026, 5, 13, 17, 0))).toBe(0.15);
+    // 23:00 and 03:00 -> overnight off-peak
+    expect(effectiveTariff(elec, new Date(2026, 5, 10, 23, 0))).toBe(0.08);
+    expect(effectiveTariff(elec, new Date(2026, 5, 11, 3, 0))).toBe(0.08);
+
+    const schedules = [{ name: "Quiet night", startHour: 22, endHour: 6, action: "pause" as const }];
+    expect(activeSchedule(schedules, new Date(2026, 5, 11, 2, 0))?.name).toBe("Quiet night");
+    expect(activeSchedule(schedules, new Date(2026, 5, 11, 12, 0))).toBeNull();
+  });
+
+  it("formats fiat values for USD, EUR, GBP, and arbitrary ISO codes", () => {
+    expect(formatFiat(12.34, "USD")).toBe("$12.34");
+    expect(formatFiat(-5.5, "EUR")).toBe("-€5.50");
+    expect(formatFiat(9.1, "GBP")).toBe("£9.10");
+    expect(formatFiat(100, "SEK", 0)).toBe("100 SEK");
   });
 });

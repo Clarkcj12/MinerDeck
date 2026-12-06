@@ -4,30 +4,39 @@ import { LoginView } from "./components/LoginView.js";
 import { SettingsDrawer } from "./components/SettingsDrawer.js";
 import { SetupWizard } from "./components/SetupWizard.js";
 import {
+  currencySymbol,
   fmtClock,
   fmtDateTime,
   fmtHashrate,
+  fmtMoney,
   fmtNum,
   fmtPayoutEta,
   fmtRemaining,
   fmtTemp,
   pickHashrateUnit,
 } from "./format.js";
-import type { AuditEntry, AuthStatus, DashboardPayload, HistoryData } from "./types.js";
+import type { AuditEntry, AuthStatus, DashboardPayload, HistoryData, HistoryPoint } from "./types.js";
 
 const COLORS = ["#5aa9ff", "#3ecf8e", "#c792ea", "#f5b84a", "#f2575c"];
+
+type HistMetric = "hashrate" | "watts" | "profit";
+type CsvFormat = "default" | "koinly" | "cointracker";
 
 export function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [data, setData] = useState<DashboardPayload | null>(null);
+  const [localHistory, setLocalHistory] = useState<HistoryPoint[]>([]);
   const [connected, setConnected] = useState(false);
   const [histHours, setHistHours] = useState<24 | 168 | 720>(24);
+  const [histMetric, setHistMetric] = useState<HistMetric>("hashrate");
+  const [csvFormat, setCsvFormat] = useState<CsvFormat>("default");
   const [history, setHistory] = useState<HistoryData>({});
   const [auditLog, setAuditLog] = useState<AuditEntry[]>([]);
   const [ctlMsg, setCtlMsg] = useState<string>("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [flash, setFlash] = useState<"" | "up" | "down">("");
   const prevPrice = useRef<number | null>(null);
+  const flashTimer = useRef<number | null>(null);
 
   const loadAuth = useCallback(async () => {
     try {
@@ -84,13 +93,35 @@ export function App() {
       const px = next.price?.price ?? null;
       if (px != null && prevPrice.current != null && px !== prevPrice.current) {
         setFlash(px > prevPrice.current ? "up" : "down");
-        window.setTimeout(() => setFlash(""), 900);
+        if (flashTimer.current != null) window.clearTimeout(flashTimer.current);
+        flashTimer.current = window.setTimeout(() => {
+          flashTimer.current = null;
+          setFlash("");
+        }, 900);
       }
       if (px != null) prevPrice.current = px;
+      if (Array.isArray(next.history)) {
+        setLocalHistory(next.history);
+      } else if (next.historyPoint) {
+        const pt = next.historyPoint;
+        setLocalHistory((prev) => {
+          const last = prev[prev.length - 1];
+          if (last && last.t === pt.t) return prev; // pure price tick — keep same reference!
+          const cutoff = pt.t - 3_600_000;
+          const kept = prev.length && prev[0]!.t < cutoff ? prev.filter((p) => p.t >= cutoff) : prev;
+          return [...kept, pt];
+        });
+      }
       setData(next);
     };
     es.onerror = () => setConnected(false);
-    return () => es.close();
+    return () => {
+      es.close();
+      if (flashTimer.current != null) {
+        window.clearTimeout(flashTimer.current);
+        flashTimer.current = null;
+      }
+    };
   }, [auth?.authenticated, auth?.needsSetup]);
 
   const postControl = async (url: string, body: Record<string, unknown>, label?: string) => {
@@ -119,31 +150,67 @@ export function App() {
       headers: { "X-CSRF-Token": auth.csrfToken },
     }).catch(() => undefined);
     setData(null);
+    setLocalHistory([]);
     await loadAuth();
   };
 
   const localSeries = useMemo<ChartSeries[]>(() => {
-    if (!data?.history.length) return [];
-    const { div, unit } = pickHashrateUnit(data.history.map((p) => p.hashrate));
+    if (!localHistory.length) return [];
+    const { div, unit } = pickHashrateUnit(localHistory.map((p) => p.hashrate));
     return [
       {
         name: "Hashrate",
         color: "#5aa9ff",
         unit,
-        pts: data.history.map((p) => [p.t / 1000, p.hashrate / div]),
+        pts: localHistory.map((p) => [p.t / 1000, p.hashrate / div]),
       },
       {
         name: "Power",
         color: "#f5b84a",
         unit: " W",
         dp: 0,
-        pts: data.history.map((p) => [p.t / 1000, p.watts]),
+        pts: localHistory.map((p) => [p.t / 1000, p.watts]),
       },
     ];
-  }, [data?.history]);
+  }, [localHistory]);
+
+  const curRate = data?.pricePerKwh ?? 0;
+  const curCurrency = data?.currency ?? "USD";
 
   const historySeries = useMemo<{ names: string[]; series: ChartSeries[]; unit: string }>(() => {
     const names = Object.keys(history);
+    if (histMetric === "watts") {
+      return {
+        names,
+        unit: "W",
+        series: names.map((n, i) => ({
+          name: n,
+          color: COLORS[i % COLORS.length]!,
+          unit: " W",
+          dp: 0,
+          pts: (history[n] ?? []).map((p) => [p.t, p.watts]),
+        })),
+      };
+    }
+    if (histMetric === "profit") {
+      const sym = currencySymbol(curCurrency);
+      return {
+        names,
+        unit: `${sym.trim()}/day`,
+        series: names.map((n, i) => ({
+          name: n,
+          color: COLORS[i % COLORS.length]!,
+          unit: `/d`,
+          dp: 2,
+          pts: (history[n] ?? []).map((p) => {
+            if (p.coinsPerDay == null || p.price == null) return [p.t, null];
+            const rev = p.coinsPerDay * p.price;
+            const pwr = p.watts != null ? ((p.watts * 24) / 1000) * curRate : 0;
+            return [p.t, rev - pwr];
+          }),
+        })),
+      };
+    }
     const allHr = names.flatMap((n) => (history[n] ?? []).map((p) => p.hashrate));
     const { div, unit } = pickHashrateUnit(allHr);
     return {
@@ -156,7 +223,7 @@ export function App() {
         pts: (history[n] ?? []).map((p) => [p.t, p.hashrate / div]),
       })),
     };
-  }, [history]);
+  }, [history, histMetric, curRate, curCurrency]);
 
   if (auth?.needsSetup && auth.csrfToken) {
     return (
@@ -189,8 +256,10 @@ export function App() {
   }
 
   const coin = data.coin.toUpperCase();
-  const gpu0 = data.local.gpus[0];
-  const totLocalWatts = data.local.gpus.reduce((s, g) => s + (g.watts ?? 0), 0);
+  const cur = data.currency;
+  const gpus = data.local.gpus;
+  const gpu0 = gpus[0];
+  const totLocalWatts = gpus.reduce((s, g) => s + (g.watts ?? 0), 0);
   const miner = data.local.miner;
   const eff =
     miner && miner.hashrate > 0 && totLocalWatts > 0
@@ -209,20 +278,23 @@ export function App() {
   const unmeasuredMachines = data.machines.filter((m) => m.watts == null).map((m) => m.name);
   const bucketSec = (histHours <= 24 ? 5 : histHours <= 168 ? 60 : 360) * 60;
   const curYear = new Date().getFullYear();
+  const csvFormatQuery = csvFormat === "default" ? "" : `&format=${csvFormat}`;
+  const csvAllQuery = csvFormat === "default" ? "" : `?format=${csvFormat}`;
 
   return (
     <>
       <header>
         <h1>MinerDeck · {coin}</h1>
         <span className="sub">
-          {gpu0?.name ?? "GPU"} · {miner ? `${miner.miner.toUpperCase()} ${miner.version ?? ""}` : "idle"}
+          {gpus.length > 1 ? `${gpus.length}× GPUs` : (gpu0?.name ?? "GPU")} ·{" "}
+          {miner ? `${miner.miner.toUpperCase()} ${miner.version ?? ""}` : "idle"}
         </span>
         <span className={`pill ${connected ? "live" : "warn"}`}>
           {connected ? (data.priceLive ? "● Live" : "● Connected") : "Reconnecting…"}
         </span>
         {data.price && (
           <span className={`price ${flash}`} title={data.price.source}>
-            {coin} ${fmtNum(price, 4)}
+            {coin} {fmtMoney(price, cur, 4)}
             {chg != null && (
               <small className={chg >= 0 ? "good" : "bad"}>
                 {chg >= 0 ? "▲" : "▼"} {fmtNum(Math.abs(chg) * 100, 1)}%
@@ -258,16 +330,33 @@ export function App() {
               ? `profile: ${data.local.profiles[data.local.activeProfile] ?? data.local.activeProfile}`
               : "not managed"}
           </div>
+          {miner?.devices && miner.devices.length > 1 && (
+            <div className="small" style={{ marginTop: 4 }}>
+              {miner.devices.map((d) => `GPU${d.index}: ${fmtHashrate(d.hashrate)}`).join(" · ")}
+            </div>
+          )}
         </div>
 
         <div className="card span3">
           <div className="label">Power</div>
           <div className="big">{totLocalWatts > 0 ? `${fmtNum(totLocalWatts, 0)} W` : "--"}</div>
-          <div className="small">
-            {gpu0?.tempC != null
-              ? `${fmtTemp(gpu0.tempC, data.tempUnit)}${gpu0.coreMHz ? ` · core ${gpu0.coreMHz} / mem ${gpu0.memMHz ?? "--"} MHz` : ""}`
-              : "no sensor data"}
-          </div>
+          {gpus.length <= 1 ? (
+            <div className="small">
+              {gpu0?.tempC != null
+                ? `${fmtTemp(gpu0.tempC, data.tempUnit)}${gpu0.memTempC != null ? ` (mem ${fmtTemp(gpu0.memTempC, data.tempUnit)})` : ""}${gpu0.fanPct != null ? ` · fan ${fmtNum(gpu0.fanPct, 0)}%` : ""}${gpu0.coreMHz ? ` · ${gpu0.coreMHz}/${gpu0.memMHz ?? "--"} MHz` : ""}`
+                : "no sensor data"}
+            </div>
+          ) : (
+            <div className="small" style={{ marginTop: 2 }}>
+              {gpus.map((g) => (
+                <div key={g.index}>
+                  GPU{g.index}: {g.watts != null ? `${fmtNum(g.watts, 0)}W` : "?"} ·{" "}
+                  {fmtTemp(g.tempC, data.tempUnit)}
+                  {g.fanPct != null ? ` · fan ${fmtNum(g.fanPct, 0)}%` : ""}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="card span3">
@@ -291,13 +380,14 @@ export function App() {
           <div className="label">Profit (all machines)</div>
           <div className="big">
             <span className={data.totals.profitPerDay >= 0 ? "good" : "bad"}>
-              ${fmtNum(data.totals.profitPerDay, 2)}/day
+              {fmtMoney(data.totals.profitPerDay, cur, 2)}/day
             </span>
           </div>
           <div className="small">
-            ≈ ${fmtNum(data.totals.profitPerDay * 30, 0)}/mo · {fmtNum(data.totals.coinsPerDay, 3)} {coin}/day
+            ≈ {fmtMoney(data.totals.profitPerDay * 30, cur, 0)}/mo · {fmtNum(data.totals.coinsPerDay, 3)}{" "}
+            {coin}/day
             {data.totals.heatCreditPerDay > 0
-              ? ` · incl. +$${fmtNum(data.totals.heatCreditPerDay, 2)}/day heat offset`
+              ? ` · incl. +${fmtMoney(data.totals.heatCreditPerDay, cur, 2)}/day heat offset`
               : ""}
             {unmeasuredMachines.length > 0 ? ` · power unknown for ${unmeasuredMachines.join(", ")}` : ""}
           </div>
@@ -354,8 +444,8 @@ export function App() {
                   <th>Watts</th>
                   <th>Temp</th>
                   <th>{coin}/day</th>
-                  <th>$/day</th>
-                  <th>Power $/day</th>
+                  <th>Rev/day</th>
+                  <th>Power/day</th>
                 </tr>
               </thead>
               <tbody>
@@ -369,8 +459,8 @@ export function App() {
                     <td>{mc.watts != null ? fmtNum(mc.watts, 0) : "?"}</td>
                     <td>{fmtTemp(mc.tempC, data.tempUnit)}</td>
                     <td>{fmtNum(mc.coinsPerDay, 3)}</td>
-                    <td>${fmtNum(mc.revenuePerDay, 2)}</td>
-                    <td>{mc.powerCostPerDay != null ? `$${fmtNum(mc.powerCostPerDay, 2)}` : "n/a"}</td>
+                    <td>{fmtMoney(mc.revenuePerDay, cur, 2)}</td>
+                    <td>{mc.powerCostPerDay != null ? fmtMoney(mc.powerCostPerDay, cur, 2) : "n/a"}</td>
                   </tr>
                 ))}
                 <tr className="total">
@@ -379,17 +469,17 @@ export function App() {
                   <td />
                   <td />
                   <td>{fmtNum(data.totals.coinsPerDay, 3)}</td>
-                  <td>${fmtNum(data.totals.revenuePerDay, 2)}</td>
-                  <td>${fmtNum(data.totals.powerCostPerDay, 2)}</td>
+                  <td>{fmtMoney(data.totals.revenuePerDay, cur, 2)}</td>
+                  <td>{fmtMoney(data.totals.powerCostPerDay, cur, 2)}</td>
                 </tr>
               </tbody>
             </table>
           </div>
           {data.network && (
             <div className="small" style={{ marginTop: 8 }}>
-              Tariff ${data.pricePerKwh}/kWh · network {fmtHashrate(data.network.hashrate)} · block reward{" "}
-              {fmtNum(data.network.blockReward, 1)} {coin} every {data.network.blockTimeSec}s · pool fee{" "}
-              {fmtNum(data.network.poolFee * 100, 0)}%
+              Tariff {fmtMoney(data.pricePerKwh, cur, 3)}/kWh · network {fmtHashrate(data.network.hashrate)} ·
+              block reward {fmtNum(data.network.blockReward, 1)} {coin} every {data.network.blockTimeSec}s ·
+              pool fee {fmtNum(data.network.poolFee * 100, 0)}%
             </div>
           )}
         </div>
@@ -432,18 +522,33 @@ export function App() {
 
         <div className="card span8">
           <div className="label">History · all machines (shared scale)</div>
-          <div className="btns" style={{ margin: "6px 0 8px" }}>
-            {(
-              [
-                [24, "24 h"],
-                [168, "7 days"],
-                [720, "30 days"],
-              ] as const
-            ).map(([h, lbl]) => (
-              <button key={h} className={histHours === h ? "active" : ""} onClick={() => setHistHours(h)}>
-                {lbl}
-              </button>
-            ))}
+          <div className="btns" style={{ margin: "6px 0 8px", justifyContent: "space-between" }}>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {(
+                [
+                  [24, "24 h"],
+                  [168, "7 days"],
+                  [720, "30 days"],
+                ] as const
+              ).map(([h, lbl]) => (
+                <button key={h} className={histHours === h ? "active" : ""} onClick={() => setHistHours(h)}>
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {(
+                [
+                  ["hashrate", "Hashrate"],
+                  ["watts", "Power W"],
+                  ["profit", "Est. Profit"],
+                ] as const
+              ).map(([m, lbl]) => (
+                <button key={m} className={histMetric === m ? "active" : ""} onClick={() => setHistMetric(m)}>
+                  {lbl}
+                </button>
+              ))}
+            </div>
           </div>
           <div className="legend">
             {historySeries.names.length ? (
@@ -464,27 +569,28 @@ export function App() {
           <div className="label">Power bill &amp; break-even</div>
           <div className="big">{fmtNum(data.bill.kwhPerDay, 1)} kWh/day</div>
           <div className="small">
-            ≈ ${fmtNum(data.bill.kwhPerDay * data.pricePerKwh, 2)}/day · $
-            {fmtNum(data.bill.kwhPerDay * data.pricePerKwh * 30, 0)}/month at ${data.pricePerKwh}/kWh
+            ≈ {fmtMoney(data.bill.kwhPerDay * data.pricePerKwh, cur, 2)}/day ·{" "}
+            {fmtMoney(data.bill.kwhPerDay * data.pricePerKwh * 30, cur, 0)}/month at{" "}
+            {fmtMoney(data.pricePerKwh, cur, 3)}/kWh
             <br />
-            Month so far: {fmtNum(data.bill.mtdKwh, 1)} kWh (${fmtNum(data.bill.mtdCost, 2)}) · projected{" "}
-            {fmtNum(data.bill.projKwh, 0)} kWh (${fmtNum(data.bill.projCost, 2)})
+            Month so far: {fmtNum(data.bill.mtdKwh, 1)} kWh ({fmtMoney(data.bill.mtdCost, cur, 2)}) ·
+            projected {fmtNum(data.bill.projKwh, 0)} kWh ({fmtMoney(data.bill.projCost, cur, 2)})
           </div>
           {be && (
             <div className="small" style={{ marginTop: 10 }}>
-              Break-even (raw power): <b>${fmtNum(be, 3)}</b>
+              Break-even (raw power): <b>{fmtMoney(be, cur, 3)}</b>
               {beHeat ? (
                 <>
                   {" "}
-                  · after heat offset: <b>${fmtNum(beHeat, 3)}</b>
+                  · after heat offset: <b>{fmtMoney(beHeat, cur, 3)}</b>
                 </>
               ) : null}{" "}
-              (now ${fmtNum(price, 3)},{" "}
+              (now {fmtMoney(price, cur, 3)},{" "}
               <span className={price > be ? "good" : "bad"}>{fmtNum(price / be, 1)}×</span>)
               <br />
               {data.machines
                 .filter((m) => m.breakEven != null)
-                .map((m) => `${m.name}: $${fmtNum(m.breakEven, 3)}`)
+                .map((m) => `${m.name}: ${fmtMoney(m.breakEven, cur, 3)}`)
                 .join(" · ")}
             </div>
           )}
@@ -554,20 +660,29 @@ export function App() {
                 </button>
               </>
             )}
-            <button
-              disabled={!canCtl}
-              onClick={() => {
-                if (
-                  window.confirm(
-                    "Auto-tune this machine? Tests clock locks (~20 min) and saves the most profitable.",
-                  )
-                ) {
-                  void postControl("/api/control", { action: "tune" });
-                }
-              }}
-            >
-              Auto-tune
-            </button>
+            {tuneRunning ? (
+              <button
+                className="resume"
+                onClick={() => void postControl("/api/control", { action: "tune-cancel" })}
+              >
+                Cancel tune
+              </button>
+            ) : (
+              <button
+                disabled={!canCtl}
+                onClick={() => {
+                  if (
+                    window.confirm(
+                      "Auto-tune this machine? Tests clock locks (~20 min) and saves the most profitable.",
+                    )
+                  ) {
+                    void postControl("/api/control", { action: "tune" });
+                  }
+                }}
+              >
+                Auto-tune
+              </button>
+            )}
           </div>
           {data.busy && (
             <div className="small warn" style={{ marginTop: 6 }}>
@@ -577,11 +692,11 @@ export function App() {
           {data.tune && (
             <div className={`small ${data.tune.running ? "warn" : "good"}`} style={{ marginTop: 6 }}>
               {data.tune.running
-                ? `Tuning: step ${data.tune.step}/${data.tune.steps} (${data.tune.current || "stock"} MHz)…`
+                ? `Tuning: step ${data.tune.step}/${data.tune.steps} (${data.tune.current || "stock"} MHz${data.tune.currentPowerLimitW ? ` / ${data.tune.currentPowerLimitW}W` : ""})…`
                 : data.tune.best
-                  ? `Last tune: best ${data.tune.best.coreLockMHz || "stock"} MHz · ${fmtHashrate(data.tune.best.hashrate)} @ ${fmtNum(data.tune.best.watts, 0)} W · $${fmtNum(data.tune.best.profitPerDay, 2)}/day`
+                  ? `Last tune: best ${data.tune.best.coreLockMHz || "stock"} MHz · ${fmtHashrate(data.tune.best.hashrate)} @ ${fmtNum(data.tune.best.watts, 0)} W · ${fmtMoney(data.tune.best.profitPerDay, cur, 2)}/day`
                   : data.tune.error
-                    ? `Tune failed: ${data.tune.error}`
+                    ? `Tune ${data.tune.cancelled ? "cancelled" : `failed: ${data.tune.error}`}`
                     : ""}
             </div>
           )}
@@ -604,8 +719,42 @@ export function App() {
 
           {data.agents.length > 0 && (
             <div style={{ marginTop: 14 }}>
+              <div className="label">Fleet quick actions (all rigs)</div>
+              <div className="btns" style={{ marginTop: 4 }}>
+                <button
+                  disabled={!canCtl}
+                  onClick={() => {
+                    if (window.confirm("Pause all rigs (local + online agents) for 1 hour?")) {
+                      void postControl("/api/fleet/control", { action: "pause", minutes: 60 }, "fleet");
+                    }
+                  }}
+                >
+                  Pause all 1h
+                </button>
+                <button
+                  disabled={!canCtl}
+                  onClick={() => {
+                    if (window.confirm("Pause all rigs (local + online agents) for 2 hours?")) {
+                      void postControl("/api/fleet/control", { action: "pause", minutes: 120 }, "fleet");
+                    }
+                  }}
+                >
+                  Pause all 2h
+                </button>
+                <button
+                  className="resume"
+                  disabled={!canCtl}
+                  onClick={() => {
+                    if (window.confirm("Resume mining on all rigs?")) {
+                      void postControl("/api/fleet/control", { action: "resume" }, "fleet");
+                    }
+                  }}
+                >
+                  Resume all
+                </button>
+              </div>
               {data.agents.map((ag) => {
-                const agCtl = ag.online && !ag.busy;
+                const agCtl = ag.online && !ag.busy && !ag.tune?.running;
                 const agPaused = !!(ag.pausedUntil || ag.autoStopped);
                 return (
                   <div key={ag.name} style={{ marginTop: 10 }}>
@@ -675,10 +824,29 @@ export function App() {
                           Pause 2h
                         </button>
                       )}
+                      {ag.tune?.running && (
+                        <button
+                          className="resume"
+                          onClick={() =>
+                            void postControl(
+                              `/api/agents/${encodeURIComponent(ag.name)}/control`,
+                              { action: "tune-cancel" },
+                              ag.name,
+                            )
+                          }
+                        >
+                          Cancel tune
+                        </button>
+                      )}
                     </div>
                     {ag.pausedUntil && (
                       <div className="small warn">
                         Paused — auto-resumes in {fmtRemaining(ag.pausedUntil)}
+                      </div>
+                    )}
+                    {ag.tune?.running && (
+                      <div className="small warn">
+                        Tuning: step {ag.tune.step}/{ag.tune.steps} ({ag.tune.current || "stock"} MHz)…
                       </div>
                     )}
                     {ag.busy && <div className="small warn">{ag.busy}…</div>}
@@ -744,15 +912,15 @@ export function App() {
                   <div className="total-val">
                     {fmtNum(v.amount, 3)} {coin}
                   </div>
-                  <div className="small">${fmtNum(v.value, 2)} when received</div>
+                  <div className="small">{fmtMoney(v.value, cur, 2)} when received</div>
                   {v.powerComplete && net != null ? (
                     <div className="small">
-                      Power ${fmtNum(v.powerCost, 2)}
-                      {useHeat ? ` (−$${fmtNum(v.heatCredit, 2)} heat)` : ""} ·{" "}
-                      <span className={net >= 0 ? "good" : "bad"}>Net ${fmtNum(net, 2)}</span>
+                      Power {fmtMoney(v.powerCost, cur, 2)}
+                      {useHeat ? ` (−${fmtMoney(v.heatCredit, cur, 2)} heat)` : ""} ·{" "}
+                      <span className={net >= 0 ? "good" : "bad"}>Net {fmtMoney(net, cur, 2)}</span>
                     </div>
                   ) : v.powerCost != null && v.powerCost > 0 ? (
-                    <div className="small">Power tracked so far: ${fmtNum(v.powerCost, 2)}</div>
+                    <div className="small">Power tracked so far: {fmtMoney(v.powerCost, cur, 2)}</div>
                   ) : null}
                 </div>
               );
@@ -774,8 +942,8 @@ export function App() {
                   <tr key={p.id}>
                     <td>{fmtDateTime(p.at)}</td>
                     <td>{fmtNum(p.amount, 4)}</td>
-                    <td>{p.price != null ? `$${fmtNum(p.price, 4)}` : "--"}</td>
-                    <td>{p.value != null ? `$${fmtNum(p.value, 2)}` : "--"}</td>
+                    <td>{p.price != null ? fmtMoney(p.price, cur, 4) : "--"}</td>
+                    <td>{p.value != null ? fmtMoney(p.value, cur, 2) : "--"}</td>
                     <td className="small" title={p.txid ?? p.id}>
                       {(p.txid ?? p.id).slice(0, 12)}…
                     </td>
@@ -784,13 +952,35 @@ export function App() {
               </tbody>
             </table>
           </div>
-          <div className="btns" style={{ marginTop: 10 }}>
-            <a href={`/api/export/payouts.csv?year=${curYear}`}>
+          <div className="btns" style={{ marginTop: 10, alignItems: "center" }}>
+            <select
+              aria-label="CSV export format"
+              value={csvFormat}
+              onChange={(e) => setCsvFormat(e.target.value as CsvFormat)}
+              style={{
+                background: "#222836",
+                color: "var(--fg)",
+                border: "1px solid var(--line)",
+                borderRadius: 8,
+                padding: "7px 10px",
+                font: "inherit",
+              }}
+            >
+              <option value="default">Format: Standard CSV</option>
+              <option value="koinly">Format: Koinly</option>
+              <option value="cointracker">Format: CoinTracker</option>
+            </select>
+            <a href={`/api/export/payouts.csv?year=${curYear}${csvFormatQuery}`}>
               <button>Download tax CSV ({curYear})</button>
             </a>
-            <a href="/api/export/payouts.csv">
+            <a href={`/api/export/payouts.csv${csvAllQuery}`}>
               <button>Download all payouts (CSV)</button>
             </a>
+            {auth?.client === "local" && (
+              <a href="/api/backup/ledger.db">
+                <button>Backup SQLite DB</button>
+              </a>
+            )}
           </div>
           <div className="small" style={{ marginTop: 6 }}>
             Mined coins are generally taxable income at fair market value when received. Record only, not tax

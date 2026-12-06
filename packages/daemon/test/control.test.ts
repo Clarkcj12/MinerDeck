@@ -131,7 +131,7 @@ describe("Watchdog", () => {
     w.tick(T);
     expect(restart).not.toHaveBeenCalled();
     w.tick(T + 61_000);
-    expect(restart).toHaveBeenCalledWith("tuned", "no miner running");
+    expect(restart).toHaveBeenCalledWith("tuned", "no miner running", "watchdog");
   });
 
   it("restarts on zero hashrate and on missing shares", () => {
@@ -139,13 +139,13 @@ describe("Watchdog", () => {
     a.state.local.miner = { miner: "krig", hashrate: 0, accepted: 5, rejected: 0, stale: 0 };
     a.w.tick(T);
     a.w.tick(T + 181_000);
-    expect(a.restart).toHaveBeenCalledWith("tuned", "hashrate is zero");
+    expect(a.restart).toHaveBeenCalledWith("tuned", "hashrate is zero", "watchdog");
 
     const b = wd();
     b.state.local.miner = { miner: "krig", hashrate: 121 * TH, accepted: 5, rejected: 0, stale: 0 };
     b.w.tick(T);
     b.w.tick(T + 21 * 60_000);
-    expect(b.restart).toHaveBeenCalledWith("tuned", "no accepted share in 20 min");
+    expect(b.restart).toHaveBeenCalledWith("tuned", "no accepted share in 20 min", "watchdog");
   });
 
   it("leaves a healthy miner alone", () => {
@@ -171,14 +171,34 @@ describe("Watchdog", () => {
     expect(t.restart).not.toHaveBeenCalled();
   });
 
-  it("gives up after the hourly cap and says so", () => {
+  it("gives up after the hourly cap and only notifies once (no 2s alert spam)", () => {
     const { w, restart, notify } = wd();
     for (let i = 0; i < 6; i++) {
       w.tick(T + i * 120_000);
       w.tick(T + i * 120_000 + 61_000);
     }
     expect(restart).toHaveBeenCalledTimes(4);
-    expect(notify).toHaveBeenCalledWith("Miner keeps failing", expect.any(String), 5);
+    const giveUps = notify.mock.calls.filter((c) => c[0] === "Miner keeps failing");
+    expect(giveUps).toHaveLength(1);
+    expect(giveUps[0]![2]).toBe(5);
+  });
+
+  it("enforces mining schedules (pause and restore when window ends)", () => {
+    const cfg = testConfig();
+    cfg.machine.schedules = [{ name: "Peak pause", startHour: 16, endHour: 21, action: "pause" }];
+    const state = new State(cfg);
+    state.local.activeProfile = "tuned";
+    const restart = vi.fn();
+    const stop = vi.fn();
+    const w = new Watchdog({ state, restart, stop, tuning: () => false, startedAt: 0 });
+    const peak = new Date(2026, 5, 10, 17, 0, 0).getTime();
+    w.tick(peak);
+    expect(stop).toHaveBeenCalledWith("schedule: Peak pause", "schedule");
+    expect(state.autoStopped).toBe(true);
+    const after = new Date(2026, 5, 10, 21, 5, 0).getTime();
+    w.tick(after);
+    expect(restart).toHaveBeenCalledWith("tuned", 'schedule "Peak pause" ended', "schedule");
+    expect(state.autoStopped).toBe(false);
   });
 
   it("auto-resumes after timed pause and stops on sustained critical GPU temperature", () => {
@@ -192,7 +212,7 @@ describe("Watchdog", () => {
     w.tick(T);
     expect(restart).not.toHaveBeenCalled();
     w.tick(T + 61_000);
-    expect(restart).toHaveBeenCalledWith("tuned", "pause ended");
+    expect(restart).toHaveBeenCalledWith("tuned", "pause ended", "watchdog");
     expect(state.pausedUntil).toBeNull();
 
     // Thermal protection
@@ -277,7 +297,7 @@ describe("Watchdog", () => {
     w.tick(T + 70 * 60_000);
     expect(restart).not.toHaveBeenCalled();
     w.tick(T + 101 * 60_000);
-    expect(restart).toHaveBeenCalledWith("tuned", "break-even recovered");
+    expect(restart).toHaveBeenCalledWith("tuned", "break-even recovered", "breakeven");
     expect(state.autoStopped).toBe(false);
   });
 });
@@ -328,5 +348,31 @@ describe("Autotune", () => {
       startWithClocks: async () => {},
     });
     expect(at.start("tuned")).toMatch(/price/);
+  });
+
+  it("supports mid-run cancellation and restores original clocks", async () => {
+    const state = new State(
+      testConfig({ autotune: { coreLockMHz: [0, 2400, 2100], warmupSec: 10, measureSec: 30 } }),
+    );
+    state.pool.network = PEARL_NET;
+    state.price.quote = { symbol: "PEARL-USD", price: 1.7, at: new Date(), source: "test" };
+    const started: Array<number | undefined> = [];
+    const saved = vi.fn(async () => {});
+    const at = new Autotune({
+      state,
+      saveConfig: saved,
+      sleep: async () => {
+        await settle();
+      },
+      startWithClocks: async (_k, clocks) => {
+        started.push(clocks.coreLockMHz);
+        if (started.length === 1) at.cancel();
+      },
+    });
+    at.start("tuned");
+    while (at.running) await settle();
+    expect(at.progress?.cancelled).toBe(true);
+    expect(saved).not.toHaveBeenCalled();
+    expect(started.length).toBe(2); // step 1 + restore
   });
 });

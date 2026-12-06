@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { tempFromInput, tempInputValue, type TempUnit } from "../format.js";
+import { currencySymbol, tempFromInput, tempInputValue, type TempUnit } from "../format.js";
 
 interface ProfileCfg {
   name: string;
@@ -25,6 +25,22 @@ interface AgentCfg {
   certFingerprint?: string;
 }
 
+interface TouRuleCfg {
+  days?: number[];
+  startHour: number;
+  endHour: number;
+  pricePerKwh: number;
+}
+
+interface ScheduleRuleCfg {
+  name: string;
+  days?: number[];
+  startHour: number;
+  endHour: number;
+  action: "pause" | "profile";
+  profile?: string;
+}
+
 interface MinerDeckConfig {
   version: 1;
   currency: string;
@@ -36,6 +52,7 @@ interface MinerDeckConfig {
   electricity: {
     pricePerKwh: number;
     heating?: { offsetFraction: number; months: number[] };
+    tou?: TouRuleCfg[];
   };
   server: { port: number; remoteAccess: { enabled: boolean; allow: string[] } };
   machine: {
@@ -63,16 +80,27 @@ interface MinerDeckConfig {
       resumeMinutes: number;
       includeHeating: boolean;
     };
+    schedules?: ScheduleRuleCfg[];
   };
   agents: AgentCfg[];
-  notifiers: Array<{ type: "ntfy"; server: string; topicSecret: string }>;
+  notifiers: Array<
+    | { type: "ntfy"; server: string; topicSecret: string }
+    | { type: "webhook"; format: "generic" | "discord" | "slack"; urlSecret: string }
+    | { type: "telegram"; botTokenSecret: string; chatIdSecret: string }
+  >;
   alerts: {
     maxTempC: number;
     hashrateDropPct: number;
     workerOfflineMinutes: number;
     priceMovePct: number;
   };
-  autotune: { coreLockMHz: number[]; warmupSec: number; measureSec: number };
+  autotune: {
+    coreLockMHz: number[];
+    powerLimitW?: number[];
+    memLockMHz?: number[];
+    warmupSec: number;
+    measureSec: number;
+  };
 }
 
 interface PairingStatus {
@@ -81,6 +109,7 @@ interface PairingStatus {
   name: string | null;
   expiresAt: number | null;
   commands: Array<{ label: string; command: string }>;
+  linuxCommands?: Array<{ label: string; command: string }>;
   pairedUrl: string | null;
 }
 
@@ -142,8 +171,10 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
   const [pairName, setPairName] = useState("laptop");
   const [pairStatus, setPairStatus] = useState<PairingStatus | null>(null);
   const [pairCmdIdx, setPairCmdIdx] = useState(0);
+  const [pairOs, setPairOs] = useState<"win" | "linux">("win");
   const [pairErr, setPairErr] = useState("");
   const [copied, setCopied] = useState(false);
+  const [testAlertMsg, setTestAlertMsg] = useState("");
 
   // A reload (e.g. from the pairing poll) must never land on top of a save: none start while a save
   // is in flight (they run once it ends), and any that started before the save are discarded.
@@ -223,6 +254,31 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
     } catch {
       setPairErr("Could not start pairing");
     }
+  };
+
+  const sendTestAlert = async () => {
+    setTestAlertMsg("Sending…");
+    try {
+      const r = await fetch("/api/alerts/test", {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrfToken },
+      });
+      const j = (await r.json().catch(() => ({}))) as { result?: string; error?: string };
+      setTestAlertMsg(r.ok ? (j.result ?? "Sent") : (j.error ?? `Failed (${r.status})`));
+    } catch {
+      setTestAlertMsg("Could not reach daemon");
+    }
+  };
+
+  const exportConfigJson = () => {
+    if (!cfg) return;
+    const blob = new Blob([JSON.stringify(cfg, null, 2) + "\n"], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "minerdeck.json";
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const cancelPairing = async () => {
@@ -404,11 +460,18 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
     if (profileKeys.length <= 1) return;
     const rest = { ...cfg.machine.profiles };
     delete rest[key];
+    const nextTp = { ...cfg.machine.thermalProtection };
+    if (nextTp.fallbackProfile === key) delete nextTp.fallbackProfile;
+    const nextSchedules = (cfg.machine.schedules ?? []).filter(
+      (s) => !(s.action === "profile" && s.profile === key),
+    );
     setCfg({
       ...cfg,
       machine: {
         ...cfg.machine,
         profiles: rest,
+        thermalProtection: nextTp,
+        schedules: nextSchedules,
         ...(cfg.machine.autostartProfile === key ? { autostartProfile: Object.keys(rest)[0] } : {}),
       },
     });
@@ -551,6 +614,94 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
                   </>
                 )}
               </div>
+
+              <div className="section-box">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div className="label">Time-of-Use (TOU) tariff windows</div>
+                  <button
+                    type="button"
+                    style={{ padding: "3px 8px", fontSize: 12 }}
+                    onClick={() =>
+                      setCfg({
+                        ...cfg,
+                        electricity: {
+                          ...cfg.electricity,
+                          tou: [
+                            ...(cfg.electricity.tou ?? []),
+                            { startHour: 16, endHour: 21, pricePerKwh: cfg.electricity.pricePerKwh * 1.5 },
+                          ],
+                        },
+                      })
+                    }
+                  >
+                    + Add window
+                  </button>
+                </div>
+                <div className="small" style={{ marginTop: 4 }}>
+                  Optional peak/off-peak rates (local hours 0–24). First matching window overrides the base
+                  tariff.
+                </div>
+                {(cfg.electricity.tou ?? []).map((rule, idx) => (
+                  <div key={idx} className="form-grid" style={{ marginTop: 8, alignItems: "end" }}>
+                    <label>
+                      <span className="small">Start–End hour (0–24)</span>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <input
+                          type="number"
+                          min="0"
+                          max="23"
+                          value={rule.startHour}
+                          onChange={(e) => {
+                            const next = [...(cfg.electricity.tou ?? [])];
+                            next[idx] = { ...rule, startHour: Number(e.target.value) || 0 };
+                            setCfg({ ...cfg, electricity: { ...cfg.electricity, tou: next } });
+                          }}
+                        />
+                        <input
+                          type="number"
+                          min="1"
+                          max="24"
+                          value={rule.endHour}
+                          onChange={(e) => {
+                            const next = [...(cfg.electricity.tou ?? [])];
+                            next[idx] = { ...rule, endHour: Number(e.target.value) || 24 };
+                            setCfg({ ...cfg, electricity: { ...cfg.electricity, tou: next } });
+                          }}
+                        />
+                      </div>
+                    </label>
+                    <label>
+                      <span className="small">Rate ({currencySymbol(cfg.currency).trim()}/kWh)</span>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          max="5"
+                          value={rule.pricePerKwh}
+                          onChange={(e) => {
+                            const next = [...(cfg.electricity.tou ?? [])];
+                            next[idx] = { ...rule, pricePerKwh: Number(e.target.value) || 0 };
+                            setCfg({ ...cfg, electricity: { ...cfg.electricity, tou: next } });
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = (cfg.electricity.tou ?? []).filter((_, i) => i !== idx);
+                            const elec = { ...cfg.electricity };
+                            if (next.length) elec.tou = next;
+                            else delete elec.tou;
+                            setCfg({ ...cfg, electricity: elec });
+                          }}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </label>
+                  </div>
+                ))}
+              </div>
             </>
           )}
 
@@ -616,6 +767,12 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
                       }
                     />
                   </label>
+                </div>
+                <div className="btns" style={{ marginTop: 8, alignItems: "center" }}>
+                  <button type="button" onClick={() => void sendTestAlert()}>
+                    Send test alert
+                  </button>
+                  {testAlertMsg && <span className="small">{testAlertMsg}</span>}
                 </div>
               </div>
 
@@ -731,18 +888,18 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
                   <span className="small">Fallback profile (empty = stop miner)</span>
                   <select
                     value={cfg.machine.thermalProtection.fallbackProfile ?? ""}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextTp = { ...cfg.machine.thermalProtection };
+                      if (e.target.value) nextTp.fallbackProfile = e.target.value;
+                      else delete nextTp.fallbackProfile;
                       setCfg({
                         ...cfg,
                         machine: {
                           ...cfg.machine,
-                          thermalProtection: {
-                            ...cfg.machine.thermalProtection,
-                            ...(e.target.value ? { fallbackProfile: e.target.value } : {}),
-                          },
+                          thermalProtection: nextTp,
                         },
-                      })
-                    }
+                      });
+                    }}
                   >
                     <option value="">Stop miner</option>
                     {profileKeys.map((k) => (
@@ -851,6 +1008,124 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
                   </label>
                 </div>
               </div>
+
+              <div className="section-box">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div className="label">Mining schedules (quiet / peak hours)</div>
+                  <button
+                    type="button"
+                    style={{ padding: "3px 8px", fontSize: 12 }}
+                    onClick={() =>
+                      setCfg({
+                        ...cfg,
+                        machine: {
+                          ...cfg.machine,
+                          schedules: [
+                            ...(cfg.machine.schedules ?? []),
+                            { name: "Peak pause", startHour: 16, endHour: 21, action: "pause" },
+                          ],
+                        },
+                      })
+                    }
+                  >
+                    + Add schedule
+                  </button>
+                </div>
+                {(cfg.machine.schedules ?? []).map((sch, idx) => (
+                  <div key={idx} className="form-grid" style={{ marginTop: 8, alignItems: "end" }}>
+                    <label>
+                      <span className="small">Label</span>
+                      <input
+                        value={sch.name}
+                        onChange={(e) => {
+                          const next = [...(cfg.machine.schedules ?? [])];
+                          next[idx] = { ...sch, name: e.target.value };
+                          setCfg({ ...cfg, machine: { ...cfg.machine, schedules: next } });
+                        }}
+                      />
+                    </label>
+                    <label>
+                      <span className="small">Hours (start–end)</span>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <input
+                          type="number"
+                          min="0"
+                          max="23"
+                          value={sch.startHour}
+                          onChange={(e) => {
+                            const next = [...(cfg.machine.schedules ?? [])];
+                            next[idx] = { ...sch, startHour: Number(e.target.value) || 0 };
+                            setCfg({ ...cfg, machine: { ...cfg.machine, schedules: next } });
+                          }}
+                        />
+                        <input
+                          type="number"
+                          min="1"
+                          max="24"
+                          value={sch.endHour}
+                          onChange={(e) => {
+                            const next = [...(cfg.machine.schedules ?? [])];
+                            next[idx] = { ...sch, endHour: Number(e.target.value) || 24 };
+                            setCfg({ ...cfg, machine: { ...cfg.machine, schedules: next } });
+                          }}
+                        />
+                      </div>
+                    </label>
+                    <label>
+                      <span className="small">Action</span>
+                      <select
+                        value={sch.action}
+                        onChange={(e) => {
+                          const act = e.target.value as "pause" | "profile";
+                          const next = [...(cfg.machine.schedules ?? [])];
+                          if (act === "profile") {
+                            next[idx] = { ...sch, action: act, profile: sch.profile ?? profileKeys[0] ?? "" };
+                          } else {
+                            const { profile: _removed, ...rest } = sch;
+                            next[idx] = { ...rest, action: act };
+                          }
+                          setCfg({ ...cfg, machine: { ...cfg.machine, schedules: next } });
+                        }}
+                      >
+                        <option value="pause">Pause miner</option>
+                        <option value="profile">Switch profile</option>
+                      </select>
+                    </label>
+                    <div style={{ display: "flex", gap: 6, alignItems: "end" }}>
+                      {sch.action === "profile" && (
+                        <select
+                          value={sch.profile ?? ""}
+                          onChange={(e) => {
+                            const next = [...(cfg.machine.schedules ?? [])];
+                            next[idx] = { ...sch, profile: e.target.value };
+                            setCfg({ ...cfg, machine: { ...cfg.machine, schedules: next } });
+                          }}
+                        >
+                          {profileKeys.map((k) => (
+                            <option key={k} value={k}>
+                              {cfg.machine.profiles[k]!.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCfg({
+                            ...cfg,
+                            machine: {
+                              ...cfg.machine,
+                              schedules: (cfg.machine.schedules ?? []).filter((_, i) => i !== idx),
+                            },
+                          })
+                        }
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </>
           )}
 
@@ -860,15 +1135,12 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
                 <span className="label">Autostart profile</span>
                 <select
                   value={cfg.machine.autostartProfile ?? ""}
-                  onChange={(e) =>
-                    setCfg({
-                      ...cfg,
-                      machine: {
-                        ...cfg.machine,
-                        ...(e.target.value ? { autostartProfile: e.target.value } : {}),
-                      },
-                    })
-                  }
+                  onChange={(e) => {
+                    const nextMachine = { ...cfg.machine };
+                    if (e.target.value) nextMachine.autostartProfile = e.target.value;
+                    else delete nextMachine.autostartProfile;
+                    setCfg({ ...cfg, machine: nextMachine });
+                  }}
                 >
                   <option value="">None</option>
                   {profileKeys.map((k) => (
@@ -905,6 +1177,8 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
                       <select value={p.miner} onChange={(e) => updateProfile(key, { miner: e.target.value })}>
                         <option value="krig">krig</option>
                         <option value="bzminer">bzminer</option>
+                        <option value="lolminer">lolminer</option>
+                        <option value="rigel">rigel</option>
                       </select>
                     </label>
                     <label>
@@ -1035,6 +1309,24 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
 
                 {pairStatus?.active && pairStatus.commands.length > 0 ? (
                   <div style={{ marginTop: 10 }}>
+                    <div className="btns" style={{ marginTop: 0, marginBottom: 6 }}>
+                      <button
+                        type="button"
+                        className={pairOs === "win" ? "active" : ""}
+                        style={{ padding: "4px 8px", fontSize: 12 }}
+                        onClick={() => setPairOs("win")}
+                      >
+                        Windows (PowerShell)
+                      </button>
+                      <button
+                        type="button"
+                        className={pairOs === "linux" ? "active" : ""}
+                        style={{ padding: "4px 8px", fontSize: 12 }}
+                        onClick={() => setPairOs("linux")}
+                      >
+                        Linux (sh)
+                      </button>
+                    </div>
                     {pairStatus.commands.length > 1 && (
                       <div className="btns" style={{ marginTop: 0, marginBottom: 6 }}>
                         {pairStatus.commands.map((c, idx) => (
@@ -1050,31 +1342,41 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
                         ))}
                       </div>
                     )}
-                    <div className="topic-box" style={{ fontSize: 12 }}>
-                      {pairStatus.commands[pairCmdIdx]?.command ?? pairStatus.commands[0]!.command}
-                    </div>
-                    <div className="small" style={{ marginTop: 6 }}>
-                      Run in an <b>Administrator PowerShell</b> on <b>{pairStatus.name}</b> — waiting for it
-                      to check in…
-                    </div>
-                    <div className="btns">
-                      <button
-                        type="button"
-                        className="active"
-                        onClick={() => {
-                          const cmd =
-                            pairStatus.commands[pairCmdIdx]?.command ?? pairStatus.commands[0]!.command;
-                          void navigator.clipboard?.writeText(cmd);
-                          setCopied(true);
-                          window.setTimeout(() => setCopied(false), 2000);
-                        }}
-                      >
-                        {copied ? "Copied!" : "Copy PowerShell command"}
-                      </button>
-                      <button type="button" onClick={() => void cancelPairing()}>
-                        Cancel
-                      </button>
-                    </div>
+                    {(() => {
+                      const list =
+                        pairOs === "linux" && pairStatus.linuxCommands?.length
+                          ? pairStatus.linuxCommands
+                          : pairStatus.commands;
+                      const cmd = list[pairCmdIdx]?.command ?? list[0]!.command;
+                      return (
+                        <>
+                          <div className="topic-box" style={{ fontSize: 12 }}>
+                            {cmd}
+                          </div>
+                          <div className="small" style={{ marginTop: 6 }}>
+                            Run in{" "}
+                            <b>{pairOs === "linux" ? "a Linux terminal" : "an Administrator PowerShell"}</b>{" "}
+                            on <b>{pairStatus.name}</b> — waiting for it to check in…
+                          </div>
+                          <div className="btns">
+                            <button
+                              type="button"
+                              className="active"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(cmd);
+                                setCopied(true);
+                                window.setTimeout(() => setCopied(false), 2000);
+                              }}
+                            >
+                              {copied ? "Copied!" : "Copy command"}
+                            </button>
+                            <button type="button" onClick={() => void cancelPairing()}>
+                              Cancel
+                            </button>
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
                 ) : (
                   <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
@@ -1204,9 +1506,14 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
         {savedMsg && <div className="good small">{savedMsg}</div>}
 
         <div className="drawer-foot">
-          <button type="button" onClick={onClose}>
-            Close
-          </button>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button type="button" onClick={onClose}>
+              Close
+            </button>
+            <button type="button" onClick={exportConfigJson}>
+              Export JSON
+            </button>
+          </div>
           <button type="submit" className="active" disabled={busy || !canEdit}>
             {busy ? "Saving…" : "Save & apply"}
           </button>

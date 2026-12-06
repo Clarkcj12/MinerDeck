@@ -49,6 +49,30 @@ export function fmtNum(x: number | null | undefined, digits = 1): string {
   return x.toFixed(digits);
 }
 
+const CURRENCY_SYMBOLS: Record<string, string> = {
+  USD: "$",
+  EUR: "€",
+  GBP: "£",
+  CAD: "CA$",
+  AUD: "A$",
+  JPY: "¥",
+  CHF: "CHF ",
+};
+
+export function currencySymbol(currency = "USD"): string {
+  const code = currency.toUpperCase();
+  return CURRENCY_SYMBOLS[code] ?? `${code} `;
+}
+
+export function fmtMoney(x: number | null | undefined, currency = "USD", digits = 2): string {
+  if (x == null || Number.isNaN(x)) return "--";
+  const code = currency.toUpperCase();
+  const sym = CURRENCY_SYMBOLS[code];
+  const sign = x < 0 ? "-" : "";
+  const abs = Math.abs(x).toFixed(digits);
+  return sym ? `${sign}${sym}${abs}` : `${sign}${abs} ${code}`;
+}
+
 export function fmtHashrate(hs: number | null | undefined, digits = 1): string {
   if (hs == null || Number.isNaN(hs) || hs <= 0) return "--";
   for (const [div, unit] of UNITS) {

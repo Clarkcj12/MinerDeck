@@ -1,29 +1,41 @@
 #!/usr/bin/env node
 /**
  * MinerDeck CLI entrypoint:
- *   minerdeck                               Run dashboard + collectors + watchdog + HTTP/SSE server
- *   minerdeck --demo [--port 8420]          Run simulated demo mode (no GPU/miner/wallet needed)
- *   minerdeck agent [--port 8421]           Run remote rig agent over pinned HTTPS
- *   minerdeck set-password                  Set password hash in secrets.json (for remote access)
- *   minerdeck import-minedash <db> [--coin] Import history & payouts from MineDash SQLite DB
- *   minerdeck schema                        Print minerdeck.json JSON Schema to stdout
+ *   minerdeck                                     Run dashboard + collectors + watchdog + HTTP/SSE server
+ *   minerdeck --demo [--port 8420]                Run simulated demo mode (no GPU/miner/wallet needed)
+ *   minerdeck agent [--port 8421]                 Run remote rig agent over pinned HTTPS
+ *   minerdeck set-password                        Set password hash in secrets.json (for remote access)
+ *   minerdeck import-minedash <db> [--coin]       Import history & payouts from MineDash SQLite DB
+ *   minerdeck install-service [--agent] [--dry-run]   Install OS startup service (Windows Task / systemd)
+ *   minerdeck uninstall-service [--agent] [--dry-run] Remove OS startup service
+ *   minerdeck schema                              Print minerdeck.json JSON Schema to stdout
  */
-import { createCoinbase, createNtfy, createNvidiaSmi, miners, pools } from "@minerdeck/adapters";
-import { configJsonSchema, parseConfig, type Config, type Notifier } from "@minerdeck/core";
+import {
+  createAmdSmi,
+  createNtfy,
+  createPriceAdapter,
+  createTelegram,
+  createWebhook,
+  miners,
+  pools,
+} from "@minerdeck/adapters";
+import { configJsonSchema, formatFiat, parseConfig, type Config, type Notifier } from "@minerdeck/core";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { AgentPoller, AgentServer } from "./agent.js";
+import { AlertEvaluator } from "./alerts.js";
 import { hashPassword } from "./auth.js";
 import { Autotune } from "./autotune.js";
 import { Collectors } from "./collectors.js";
 import { startDemo } from "./demo.js";
-import { exec, httpGet, httpPost, readTail } from "./io.js";
+import { createNvidiaSmiStreamSensor, exec, httpGet, httpPost, readTail } from "./io.js";
 import { Ledger } from "./ledger.js";
 import { PairingManager } from "./pairing.js";
 import { ProcessManager, defaultOps } from "./process.js";
 import { DashboardServer } from "./server.js";
+import { installService, uninstallService } from "./service.js";
 import { SetupServer } from "./setup.js";
 import { State } from "./state.js";
 import { Store, type Secrets } from "./store.js";
@@ -44,16 +56,53 @@ function findWebDist(): string | undefined {
   return candidates.find((p) => existsSync(path.join(p, "index.html")));
 }
 
-function makeNotifiers(cfg: State["config"], secrets: Secrets): Notifier[] {
+function makeNotifiers(cfg: State["config"], secrets: Secrets, onWarn?: (msg: string) => void): Notifier[] {
   const out: Notifier[] = [];
   for (const n of cfg.notifiers) {
-    if (n.type === "ntfy") {
-      const topic = secrets.values?.[n.topicSecret];
-      if (!topic) continue;
-      out.push(createNtfy({ server: n.server, topic, post: httpPost }));
+    try {
+      if (n.type === "ntfy") {
+        const topic = secrets.values?.[n.topicSecret];
+        if (!topic) continue;
+        out.push(createNtfy({ server: n.server, topic, post: httpPost }));
+      } else if (n.type === "webhook") {
+        const url = secrets.values?.[n.urlSecret];
+        if (!url) continue;
+        out.push(createWebhook({ url, format: n.format, post: httpPost }));
+      } else if (n.type === "telegram") {
+        const botToken = secrets.values?.[n.botTokenSecret];
+        const chatId = secrets.values?.[n.chatIdSecret];
+        if (!botToken || !chatId) continue;
+        out.push(createTelegram({ botToken, chatId, post: httpPost }));
+      }
+    } catch (e) {
+      onWarn?.(`notifier ${n.type} skipped: ${(e as Error).message}`);
     }
   }
   return out;
+}
+
+function validateKnownAdapters(cfg: Config): string[] {
+  const issues: string[] = [];
+  if (!Object.hasOwn(pools, cfg.pool.adapter)) {
+    issues.push(`pool.adapter: unknown pool adapter "${cfg.pool.adapter}"`);
+  }
+  try {
+    createPriceAdapter(cfg.price.adapter, cfg.price.symbols);
+  } catch (e) {
+    issues.push(`price.adapter: ${(e as Error).message}`);
+  }
+  for (const [k, p] of Object.entries(cfg.machine.profiles)) {
+    if (!Object.hasOwn(miners, p.miner)) {
+      issues.push(`machine.profiles.${k}.miner: unknown miner adapter "${p.miner}"`);
+    }
+  }
+  return issues;
+}
+
+function makeLocalSensors() {
+  return process.platform === "win32"
+    ? [createNvidiaSmiStreamSensor(2)]
+    : [createNvidiaSmiStreamSensor(2), createAmdSmi(exec)];
 }
 
 async function cmdSetPassword(store: Store): Promise<void> {
@@ -105,7 +154,10 @@ async function cmdAgentInit(store: Store, args: string[], port: number): Promise
         autostartProfile: "default",
         profiles: {
           default: {
-            name: minerAdapter === "bzminer" ? "BzMiner stock" : "KRig stock",
+            name:
+              minerAdapter === "bzminer"
+                ? "BzMiner stock"
+                : `${miners[minerAdapter]?.displayName ?? minerAdapter} stock`,
             miner: minerAdapter,
             exePath,
             pool: { adapter: poolAdapter, url: poolUrl },
@@ -160,7 +212,7 @@ async function cmdAgent(store: Store, port: number): Promise<void> {
   });
   const pool = pools[cfg.pool.adapter];
   if (!pool) throw new Error(`unknown pool adapter "${cfg.pool.adapter}"`);
-  const price = createCoinbase();
+  const price = createPriceAdapter(cfg.price.adapter, cfg.price.symbols);
   const collectors = new Collectors({
     state,
     http: httpGet,
@@ -168,15 +220,16 @@ async function cmdAgent(store: Store, port: number): Promise<void> {
     miners,
     pool,
     price,
-    sensors: [createNvidiaSmi(exec)],
+    sensors: makeLocalSensors(),
   });
   const watchdog = new Watchdog({
     state,
-    restart: (p) => pm.control({ start: p }, "watchdog"),
+    restart: (p, _reason, actor) => pm.control({ start: p }, actor ?? "watchdog"),
     stop: (_reason, actor) => pm.control("stop", actor),
     tuning: () => autotune.running,
     startedAt: Date.now(),
   });
+  const alertEval = new AlertEvaluator({ state });
 
   const server = new AgentServer({
     state,
@@ -187,7 +240,10 @@ async function cmdAgent(store: Store, port: number): Promise<void> {
   });
   const bound = await server.listen(port);
   collectors.start();
-  const wdTimer = setInterval(() => watchdog.tick(), 2_000);
+  const wdTimer = setInterval(() => {
+    watchdog.tick();
+    alertEval.tick();
+  }, 2_000);
 
   console.log(`MinerDeck agent "${cfg.machine.name}" listening on https://0.0.0.0:${bound}`);
   console.log(`Certificate SHA-256 fingerprint: ${cert.fingerprint256}`);
@@ -231,7 +287,7 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
   const ledger = new Ledger(path.join(store.dataDir, "minerdeck.db"));
   const state = new State(cfg);
   const ops = defaultOps();
-  const notifiers = makeNotifiers(cfg, secrets);
+  let notifiers = makeNotifiers(cfg, secrets, (m) => state.log(m));
   const notify = (title: string, message: string, priority: 3 | 4 | 5) => {
     for (const n of notifiers) void n.send({ title, message, priority }).catch(() => undefined);
   };
@@ -248,9 +304,10 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
     saveConfig: (c) => store.saveConfig(c),
     notify: (title, msg) => notify(title, msg, 3),
   });
-  const pool = pools[cfg.pool.adapter];
-  if (!pool) throw new Error(`unknown pool adapter "${cfg.pool.adapter}"`);
-  const price = createCoinbase(undefined, cfg.price.symbols);
+  const initialPool = pools[cfg.pool.adapter];
+  if (!initialPool) throw new Error(`unknown pool adapter "${cfg.pool.adapter}"`);
+  let pool = initialPool;
+  let price = createPriceAdapter(cfg.price.adapter, cfg.price.symbols);
   const collectors = new Collectors({
     state,
     http: httpGet,
@@ -258,17 +315,18 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
     miners,
     pool,
     price,
-    sensors: [createNvidiaSmi(exec)],
+    sensors: makeLocalSensors(),
   });
   const agents = new AgentPoller({ state, getSecrets: () => secrets });
   const watchdog = new Watchdog({
     state,
-    restart: (p) => pm.control({ start: p }, "watchdog"),
+    restart: (p, _reason, actor) => pm.control({ start: p }, actor ?? "watchdog"),
     stop: (_reason, actor) => pm.control("stop", actor),
     notify,
     tuning: () => autotune.running,
     startedAt: Date.now(),
   });
+  const alertEval = new AlertEvaluator({ state, notify });
 
   const webDistDir = findWebDist();
   const updateAgentKeys = async (keys: Record<string, string>) => {
@@ -285,6 +343,13 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
       void agents.pollAll();
     },
   });
+  let prevAdapterKey = JSON.stringify({
+    pool: cfg.pool.adapter,
+    price: cfg.price.adapter,
+    symbols: cfg.price.symbols ?? {},
+    coin: cfg.coin,
+    currency: cfg.currency,
+  });
   const server = new DashboardServer({
     state,
     ledger,
@@ -294,6 +359,45 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
     pairing,
     getSecrets: () => secrets,
     saveConfig: (next) => store.saveConfig(next),
+    validateConfig: validateKnownAdapters,
+    onConfigChanged: async (next) => {
+      secrets = await store.loadSecrets();
+      notifiers = makeNotifiers(next, secrets, (m) => state.log(m));
+      const nextKey = JSON.stringify({
+        pool: next.pool.adapter,
+        price: next.price.adapter,
+        symbols: next.price.symbols ?? {},
+        coin: next.coin,
+        currency: next.currency,
+      });
+      if (nextKey !== prevAdapterKey) {
+        prevAdapterKey = nextKey;
+        const nextPool = pools[next.pool.adapter];
+        const nextPrice = createPriceAdapter(next.price.adapter, next.price.symbols);
+        if (nextPool) pool = nextPool;
+        price = nextPrice;
+        collectors.reloadAdapters({ ...(nextPool ? { pool: nextPool } : {}), price: nextPrice });
+      }
+    },
+    sendTestNotification: async () => {
+      if (!notifiers.length) {
+        return "no notifiers configured (add ntfy, webhook, or telegram in config + secrets.json)";
+      }
+      const results = await Promise.allSettled(
+        notifiers.map((n) =>
+          n.send({
+            title: "MinerDeck test alert",
+            message: `Alerts are working on ${state.config.machine.name}.`,
+            priority: 3,
+          }),
+        ),
+      );
+      const ok = results.filter((r) => r.status === "fulfilled").length;
+      const failed = results.length - ok;
+      return failed === 0
+        ? `sent to ${ok} notifier${ok === 1 ? "" : "s"}`
+        : `sent to ${ok}/${results.length} notifiers (${failed} failed)`;
+    },
     updateAgentKeys,
     ...(webDistDir ? { webDistDir } : {}),
   });
@@ -303,7 +407,10 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
   collectors.start();
   agents.start();
 
-  const wdTimer = setInterval(() => watchdog.tick(), 2_000);
+  const wdTimer = setInterval(() => {
+    watchdog.tick();
+    alertEval.tick();
+  }, 2_000);
   let lastRollup = 0;
   const sampleTimer = setInterval(() => {
     const snap = state.snapshot();
@@ -328,20 +435,21 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
   }, 60_000);
 
   const syncPayouts = async () => {
+    const cur = state.config;
     try {
       const fresh = await ledger.syncPayouts({
         pool,
         price,
-        coin: cfg.coin,
-        wallet: cfg.wallet,
-        currency: cfg.currency,
+        coin: cur.coin,
+        wallet: cur.wallet,
+        currency: cur.currency,
         http: httpGet,
       });
       for (const p of fresh) {
-        state.log(`payout received: ${p.amount.toFixed(4)} ${cfg.coin.toUpperCase()}`);
+        state.log(`payout received: ${p.amount.toFixed(4)} ${cur.coin.toUpperCase()}`);
         notify(
           "Payout received",
-          `${p.amount.toFixed(4)} ${cfg.coin.toUpperCase()}${p.value != null ? ` = $${p.value.toFixed(2)}` : ""}`,
+          `${p.amount.toFixed(4)} ${cur.coin.toUpperCase()}${p.value != null ? ` = ${formatFiat(p.value, cur.currency, 2)}` : ""}`,
           3,
         );
       }
@@ -384,12 +492,34 @@ async function main(): Promise<void> {
   minerdeck agent [--data-dir <dir>] [--port 8421]
   minerdeck set-password [--data-dir <dir>]
   minerdeck import-minedash <minedash.db> [--coin pearl] [--data-dir <dir>]
+  minerdeck install-service [--agent] [--port <n>] [--data-dir <dir>] [--dry-run]
+  minerdeck uninstall-service [--agent] [--dry-run]
   minerdeck schema`);
     return;
   }
 
   if (args[0] === "schema") {
     console.log(JSON.stringify(configJsonSchema(), null, 2));
+    return;
+  }
+
+  if (args[0] === "install-service") {
+    const res = await installService({
+      mode: args.includes("--agent") ? "agent" : "dashboard",
+      ...(port ? { port } : {}),
+      ...(dataDir ? { dataDir } : {}),
+      dryRun: args.includes("--dry-run"),
+    });
+    console.log(`${res.detail}\n\n${res.preview}`);
+    return;
+  }
+
+  if (args[0] === "uninstall-service") {
+    const res = await uninstallService({
+      mode: args.includes("--agent") ? "agent" : "dashboard",
+      dryRun: args.includes("--dry-run"),
+    });
+    console.log(`${res.detail}\n${res.preview}`);
     return;
   }
 

@@ -6,7 +6,7 @@ export interface ChartSeries {
   color: string;
   unit?: string;
   dp?: number;
-  /** Array of [unixSeconds, value] pairs. */
+  /** Array of [unixSeconds, value] pairs, sorted ascending by unixSeconds. */
   pts: Array<[number, number | null]>;
 }
 
@@ -21,7 +21,21 @@ interface Props {
 interface HoverTip {
   x: number;
   timeLabel: string;
+  dots: Array<{ x: number; y: number; color: string }>;
   rows: Array<{ name: string; color: string; value: string }>;
+}
+
+interface PlotGeometry {
+  w: number;
+  h: number;
+  leftPad: number;
+  rightPad: number;
+  topPad: number;
+  plotW: number;
+  plotH: number;
+  x0: number;
+  xSpan: number;
+  cleaned: Array<Omit<ChartSeries, "pts"> & { pts: Array<[number, number]>; yMap: (y: number) => number }>;
 }
 
 function fmtAxisTime(tsSec: number, spanSec: number): string {
@@ -39,18 +53,42 @@ function fmtTipTime(tsSec: number): string {
   });
 }
 
+/** O(log N) nearest point lookup on sorted [t, value] pairs. */
+function nearestPoint(pts: Array<[number, number]>, targetT: number): [number, number] {
+  let lo = 0;
+  let hi = pts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (pts[mid]![0] < targetT) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0 && Math.abs(pts[lo - 1]![0] - targetT) <= Math.abs(pts[lo]![0] - targetT)) {
+    return pts[lo - 1]!;
+  }
+  return pts[lo]!;
+}
+
 export function LineChart({ series, sharedY = false, maxGapSec = 0, height = 185 }: Props) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [hoverX, setHoverX] = useState<number | null>(null);
+  const geomRef = useRef<PlotGeometry | null>(null);
   const [tip, setTip] = useState<HoverTip | null>(null);
   const [widthTick, setWidthTick] = useState(0);
 
+  // Track container resize directly via ResizeObserver (with window resize fallback).
   useEffect(() => {
+    const el = wrapRef.current;
+    if (el && typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => setWidthTick((n) => n + 1));
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
     const onResize = () => setWidthTick((n) => n + 1);
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  // Draw static canvas ONLY when series/layout changes — never on hover!
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -59,19 +97,26 @@ export function LineChart({ series, sharedY = false, maxGapSec = 0, height = 185
     const h = canvas.clientHeight;
     if (!w || !h) return;
 
-    canvas.width = w * dpr;
-    canvas.height = h * dpr;
+    const pxW = Math.round(w * dpr);
+    const pxH = Math.round(h * dpr);
+    if (canvas.width !== pxW || canvas.height !== pxH) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+    }
     const g = canvas.getContext("2d");
     if (!g) return;
-    g.scale(dpr, dpr);
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, w, h);
 
-    const cleaned = series.map((s) => ({
+    const cleanedRaw = series.map((s) => ({
       ...s,
       pts: s.pts.filter((p): p is [number, number] => p[1] != null && !Number.isNaN(p[1])),
     }));
-    const allPts = cleaned.flatMap((s) => s.pts);
-    if (allPts.length < 2) return;
+    const allPts = cleanedRaw.flatMap((s) => s.pts);
+    if (allPts.length < 2) {
+      geomRef.current = null;
+      return;
+    }
 
     const leftPad = sharedY ? 46 : 8;
     const rightPad = 60;
@@ -114,7 +159,7 @@ export function LineChart({ series, sharedY = false, maxGapSec = 0, height = 185
         const val = gy1 - (gy1 - gy0) * (k / 2);
         g.fillStyle = "#8b93a7";
         g.textAlign = "right";
-        g.fillText(fmtNum(val, val >= 100 ? 0 : 1), leftPad - 6, yy + 4);
+        g.fillText(fmtNum(val, Math.abs(val) >= 100 ? 0 : 1), leftPad - 6, yy + 4);
       }
     }
 
@@ -128,9 +173,9 @@ export function LineChart({ series, sharedY = false, maxGapSec = 0, height = 185
     g.fillText(fmtAxisTime(x1, xSpan), w - rightPad, h - 4);
 
     const endLabels: Array<{ y: number; color: string; text: string }> = [];
-    const yMaps = new Map<string, (y: number) => number>();
+    const cleanedWithMaps: PlotGeometry["cleaned"] = [];
 
-    for (const s of cleaned) {
+    for (const s of cleanedRaw) {
       if (s.pts.length < 2) continue;
       let y0: number;
       let y1: number;
@@ -149,7 +194,7 @@ export function LineChart({ series, sharedY = false, maxGapSec = 0, height = 185
         y1 += pad;
       }
       const Y = (y: number) => topPad + plotH - ((y - y0) / (y1 - y0 || 1)) * plotH;
-      yMaps.set(s.name, Y);
+      cleanedWithMaps.push({ ...s, yMap: Y });
 
       g.strokeStyle = s.color;
       g.lineWidth = 2;
@@ -182,81 +227,83 @@ export function LineChart({ series, sharedY = false, maxGapSec = 0, height = 185
       g.fillText(lb.text, w - rightPad + 6, Math.min(h - botPad, lb.y));
     }
 
-    // Crosshair + nearest-point markers when hovering
-    if (hoverX != null && hoverX >= leftPad && hoverX <= w - rightPad) {
-      g.strokeStyle = "rgba(230,232,238,0.35)";
-      g.lineWidth = 1;
-      g.beginPath();
-      g.moveTo(hoverX, topPad);
-      g.lineTo(hoverX, topPad + plotH);
-      g.stroke();
+    geomRef.current = {
+      w,
+      h,
+      leftPad,
+      rightPad,
+      topPad,
+      plotW,
+      plotH,
+      x0,
+      xSpan,
+      cleaned: cleanedWithMaps,
+    };
+  }, [series, sharedY, maxGapSec, widthTick]);
 
-      const targetT = x0 + ((hoverX - leftPad) / plotW) * xSpan;
-      const rows: HoverTip["rows"] = [];
-      for (const s of cleaned) {
-        const Y = yMaps.get(s.name);
-        if (!Y || !s.pts.length) continue;
-        let best = s.pts[0]!;
-        let bestD = Math.abs(best[0] - targetT);
-        for (const p of s.pts) {
-          const d = Math.abs(p[0] - targetT);
-          if (d < bestD) {
-            best = p;
-            bestD = d;
-          }
-        }
-        if (maxGapSec > 0 && bestD > maxGapSec) continue;
-        g.fillStyle = s.color;
-        g.beginPath();
-        g.arc(X(best[0]), Y(best[1]), 3.5, 0, Math.PI * 2);
-        g.fill();
-        rows.push({
-          name: s.name,
-          color: s.color,
-          value: `${fmtNum(best[1], s.dp ?? 1)}${s.unit ?? ""}`,
-        });
-      }
-      setTip({ x: hoverX, timeLabel: fmtTipTime(targetT), rows });
-    } else {
-      setTip(null);
-    }
-  }, [series, sharedY, maxGapSec, hoverX, widthTick]);
-
+  // Pure DOM crosshair + O(log N) tooltip lookup — zero canvas redraws on pointer move.
   const handlePointer = (clientX: number) => {
     const c = canvasRef.current;
-    if (!c) return;
-    setHoverX(clientX - c.getBoundingClientRect().left);
+    const geom = geomRef.current;
+    if (!c || !geom) return;
+    const x = clientX - c.getBoundingClientRect().left;
+    if (x < geom.leftPad || x > geom.w - geom.rightPad) {
+      setTip(null);
+      return;
+    }
+    const targetT = geom.x0 + ((x - geom.leftPad) / geom.plotW) * geom.xSpan;
+    const X = (t: number) => geom.leftPad + ((t - geom.x0) / geom.xSpan) * geom.plotW;
+    const rows: HoverTip["rows"] = [];
+    const dots: HoverTip["dots"] = [];
+    for (const s of geom.cleaned) {
+      if (!s.pts.length) continue;
+      const best = nearestPoint(s.pts, targetT);
+      if (maxGapSec > 0 && Math.abs(best[0] - targetT) > maxGapSec) continue;
+      dots.push({ x: X(best[0]), y: s.yMap(best[1]), color: s.color });
+      rows.push({
+        name: s.name,
+        color: s.color,
+        value: `${fmtNum(best[1], s.dp ?? 1)}${s.unit ?? ""}`,
+      });
+    }
+    setTip(rows.length ? { x, timeLabel: fmtTipTime(targetT), dots, rows } : null);
   };
 
   return (
-    <div className="chart-wrap">
+    <div className="chart-wrap" ref={wrapRef}>
       <canvas
         ref={canvasRef}
         style={{ height }}
         onMouseMove={(e) => handlePointer(e.clientX)}
-        onMouseLeave={() => setHoverX(null)}
+        onMouseLeave={() => setTip(null)}
         onTouchMove={(e) => {
           if (e.touches[0]) handlePointer(e.touches[0].clientX);
         }}
-        onTouchEnd={() => setHoverX(null)}
+        onTouchEnd={() => setTip(null)}
       />
-      {tip && tip.rows.length > 0 && (
-        <div
-          className="tip"
-          style={{
-            left:
-              canvasRef.current && tip.x + 170 > canvasRef.current.clientWidth
-                ? Math.max(4, tip.x - 165)
-                : tip.x + 12,
-          }}
-        >
-          <div className="tip-time">{tip.timeLabel}</div>
-          {tip.rows.map((r) => (
-            <div key={r.name}>
-              <span style={{ color: r.color }}>●</span> {r.name}: <b>{r.value}</b>
-            </div>
+      {tip && geomRef.current && (
+        <>
+          <div
+            className="chart-crosshair"
+            style={{ left: tip.x, top: geomRef.current.topPad, height: geomRef.current.plotH }}
+          />
+          {tip.dots.map((d, idx) => (
+            <div key={idx} className="chart-dot" style={{ left: d.x, top: d.y, background: d.color }} />
           ))}
-        </div>
+          <div
+            className="tip"
+            style={{
+              left: tip.x + 170 > geomRef.current.w ? Math.max(4, tip.x - 165) : tip.x + 12,
+            }}
+          >
+            <div className="tip-time">{tip.timeLabel}</div>
+            {tip.rows.map((r) => (
+              <div key={r.name}>
+                <span style={{ color: r.color }}>●</span> {r.name}: <b>{r.value}</b>
+              </div>
+            ))}
+          </div>
+        </>
       )}
     </div>
   );

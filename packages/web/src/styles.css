@@ -220,6 +220,24 @@ tr.total td {
   position: relative;
 }
 
+.chart-crosshair {
+  position: absolute;
+  width: 1px;
+  background: rgba(230, 232, 238, 0.35);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.chart-dot {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 4;
+}
+
 canvas {
   width: 100%;
   display: block;
