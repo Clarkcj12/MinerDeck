@@ -28,6 +28,9 @@ include upgrade steps (for example config migrations).
 - Time-of-Use (TOU) electricity tariff windows (`electricity.tou`) and scheduled quiet/peak mining rules (`machine.schedules`).
 - Additional built-in adapters: `lolminer` and `rigel` miners, `twominers` pool, `coingecko` REST prices, `amd-smi` ROCm GPU sensor, NVIDIA fan speed %, and generic/Discord/Slack webhooks + Telegram notifiers.
 - Multi-GPU UI breakdown, currency-aware fiat formatting, History chart metric switcher (Hashrate / Power / Est. Profit), cancellable multi-parameter Autotune (24-combo cap), Fleet pause/resume controls, Koinly & CoinTracker tax CSV formats, streamed SQLite hot backup (`GET /api/backup/ledger.db`), Linux 1-command pairing (`/sh/<code>`), and native service installer (`minerdeck install-service` / `uninstall-service`).
+- Smart-plug / PDU wall-power adapters (`shelly-gen1`, `shelly-gen2`, `tasmota`) measuring true AC power draw with opt-in 5-second hard power-cycle (`POST /api/control { action: "power-cycle" }`).
+- Extended GPU health alerts: VRAM/memory junction temperature (`maxMemTempC`), stalled-fan detector (`minFanPct`), high rejected share rate (`maxRejectedPct`), efficiency (H/W) degradation (`efficiencyDropPct`), and optional dead-man switch heartbeat (`config.heartbeat`).
+- Rig groups (`machine.group`, `agents[].group`) with group-scoped fleet controls, versioned agent protocol (`protocolVersion: 1`) with version/uptime/poll-latency/clock-skew diagnostics, interactive **What-If Profitability Simulator & Hardware ROI** panel, **Per-Rig Drill-Down** drawer, installable PWA manifest, in-UI JSON config diff preview, and an adapter conformance test kit.
 
 ### Changed
 

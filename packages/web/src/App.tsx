@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LineChart, type ChartSeries } from "./components/LineChart.js";
 import { LoginView } from "./components/LoginView.js";
+import { RigDetailModal } from "./components/RigDetailModal.js";
 import { SettingsDrawer } from "./components/SettingsDrawer.js";
 import { SetupWizard } from "./components/SetupWizard.js";
+import { WhatIfPanel } from "./components/WhatIfPanel.js";
 import {
   currencySymbol,
   fmtClock,
@@ -15,7 +17,14 @@ import {
   fmtTemp,
   pickHashrateUnit,
 } from "./format.js";
-import type { AuditEntry, AuthStatus, DashboardPayload, HistoryData, HistoryPoint } from "./types.js";
+import type {
+  AuditEntry,
+  AuthStatus,
+  DashboardPayload,
+  HistoryData,
+  HistoryPoint,
+  MachineView,
+} from "./types.js";
 
 const COLORS = ["#5aa9ff", "#3ecf8e", "#c792ea", "#f5b84a", "#f2575c"];
 
@@ -34,6 +43,8 @@ export function App() {
   const [auditLog, setAuditLog] = useState<AuditEntry[]>([]);
   const [ctlMsg, setCtlMsg] = useState<string>("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [selectedRig, setSelectedRig] = useState<string | null>(null);
+  const [fleetGroup, setFleetGroup] = useState<string>("");
   const [flash, setFlash] = useState<"" | "up" | "down">("");
   const prevPrice = useRef<number | null>(null);
   const flashTimer = useRef<number | null>(null);
@@ -259,7 +270,12 @@ export function App() {
   const cur = data.currency;
   const gpus = data.local.gpus;
   const gpu0 = gpus[0];
-  const totLocalWatts = gpus.reduce((s, g) => s + (g.watts ?? 0), 0);
+  const gpuBoardWatts = gpus.reduce((s, g) => s + (g.watts ?? 0), 0);
+  const totLocalWatts = data.local.wallWatts ?? gpuBoardWatts;
+  const localPowerSource = data.local.powerSource ?? "gpu";
+  const selectedMachine: MachineView | null = selectedRig
+    ? (data.machines.find((m) => m.name === selectedRig) ?? null)
+    : null;
   const miner = data.local.miner;
   const eff =
     miner && miner.hashrate > 0 && totLocalWatts > 0
@@ -319,6 +335,15 @@ export function App() {
           onSaved={() => void loadAudit()}
         />
       )}
+      {selectedMachine && (
+        <RigDetailModal
+          machine={selectedMachine}
+          data={data}
+          auditLog={auditLog}
+          onClose={() => setSelectedRig(null)}
+          onPowerCycle={() => void postControl("/api/control", { action: "power-cycle" }, "smart-plug")}
+        />
+      )}
 
       <main>
         <div className="card span3">
@@ -338,8 +363,16 @@ export function App() {
         </div>
 
         <div className="card span3">
-          <div className="label">Power</div>
+          <div className="label">
+            Power{" "}
+            <span className="pill" style={{ marginLeft: 4 }}>
+              {localPowerSource === "wall" ? "Wall" : "GPU"}
+            </span>
+          </div>
           <div className="big">{totLocalWatts > 0 ? `${fmtNum(totLocalWatts, 0)} W` : "--"}</div>
+          {localPowerSource === "wall" && gpuBoardWatts > 0 && (
+            <div className="small">GPU board {fmtNum(gpuBoardWatts, 0)} W (incl. PSU/sys overhead)</div>
+          )}
           {gpus.length <= 1 ? (
             <div className="small">
               {gpu0?.tempC != null
@@ -452,11 +485,26 @@ export function App() {
                 {data.machines.map((mc) => (
                   <tr key={`${mc.source}-${mc.name}`}>
                     <td>
-                      {mc.name}
+                      <button
+                        type="button"
+                        className="link-btn"
+                        title="Inspect per-GPU stats & rig health"
+                        onClick={() => setSelectedRig(mc.name)}
+                      >
+                        {mc.name}
+                      </button>
+                      {mc.group ? (
+                        <span className="pill" style={{ marginLeft: 6 }}>
+                          {mc.group}
+                        </span>
+                      ) : null}
                       {mc.miner ? <span className="small"> ({mc.miner})</span> : null}
                     </td>
                     <td>{fmtHashrate(mc.hashrate)}</td>
-                    <td>{mc.watts != null ? fmtNum(mc.watts, 0) : "?"}</td>
+                    <td>
+                      {mc.watts != null ? fmtNum(mc.watts, 0) : "?"}
+                      {mc.powerSource === "wall" ? <span className="small"> wall</span> : null}
+                    </td>
                     <td>{fmtTemp(mc.tempC, data.tempUnit)}</td>
                     <td>{fmtNum(mc.coinsPerDay, 3)}</td>
                     <td>{fmtMoney(mc.revenuePerDay, cur, 2)}</td>
@@ -719,48 +767,102 @@ export function App() {
 
           {data.agents.length > 0 && (
             <div style={{ marginTop: 14 }}>
-              <div className="label">Fleet quick actions (all rigs)</div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <div className="label">Fleet quick actions</div>
+                {data.groups && data.groups.length > 0 && (
+                  <select
+                    aria-label="Fleet target group"
+                    value={fleetGroup}
+                    onChange={(e) => setFleetGroup(e.target.value)}
+                    style={{
+                      background: "#222836",
+                      color: "var(--fg)",
+                      border: "1px solid var(--line)",
+                      borderRadius: 6,
+                      padding: "3px 8px",
+                      fontSize: 12,
+                    }}
+                  >
+                    <option value="">All rigs</option>
+                    {data.groups.map((g) => (
+                      <option key={g} value={g}>
+                        Group: {g}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
               <div className="btns" style={{ marginTop: 4 }}>
                 <button
                   disabled={!canCtl}
                   onClick={() => {
-                    if (window.confirm("Pause all rigs (local + online agents) for 1 hour?")) {
-                      void postControl("/api/fleet/control", { action: "pause", minutes: 60 }, "fleet");
+                    const scope = fleetGroup ? `group "${fleetGroup}"` : "all rigs";
+                    if (window.confirm(`Pause ${scope} for 1 hour?`)) {
+                      void postControl(
+                        "/api/fleet/control",
+                        { action: "pause", minutes: 60, ...(fleetGroup ? { group: fleetGroup } : {}) },
+                        "fleet",
+                      );
                     }
                   }}
                 >
-                  Pause all 1h
+                  Pause {fleetGroup || "all"} 1h
                 </button>
                 <button
                   disabled={!canCtl}
                   onClick={() => {
-                    if (window.confirm("Pause all rigs (local + online agents) for 2 hours?")) {
-                      void postControl("/api/fleet/control", { action: "pause", minutes: 120 }, "fleet");
+                    const scope = fleetGroup ? `group "${fleetGroup}"` : "all rigs";
+                    if (window.confirm(`Pause ${scope} for 2 hours?`)) {
+                      void postControl(
+                        "/api/fleet/control",
+                        { action: "pause", minutes: 120, ...(fleetGroup ? { group: fleetGroup } : {}) },
+                        "fleet",
+                      );
                     }
                   }}
                 >
-                  Pause all 2h
+                  Pause {fleetGroup || "all"} 2h
                 </button>
                 <button
                   className="resume"
                   disabled={!canCtl}
                   onClick={() => {
-                    if (window.confirm("Resume mining on all rigs?")) {
-                      void postControl("/api/fleet/control", { action: "resume" }, "fleet");
+                    const scope = fleetGroup ? `group "${fleetGroup}"` : "all rigs";
+                    if (window.confirm(`Resume mining on ${scope}?`)) {
+                      void postControl(
+                        "/api/fleet/control",
+                        { action: "resume", ...(fleetGroup ? { group: fleetGroup } : {}) },
+                        "fleet",
+                      );
                     }
                   }}
                 >
-                  Resume all
+                  Resume {fleetGroup || "all"}
                 </button>
               </div>
               {data.agents.map((ag) => {
                 const agCtl = ag.online && !ag.busy && !ag.tune?.running;
                 const agPaused = !!(ag.pausedUntil || ag.autoStopped);
+                const verMismatch = ag.version && data.version && ag.version !== data.version;
                 return (
                   <div key={ag.name} style={{ marginTop: 10 }}>
                     <div className="label">
-                      {ag.name}{" "}
-                      {ag.online ? <span className="good">●</span> : <span className="bad">○ offline</span>}
+                      <button type="button" className="link-btn" onClick={() => setSelectedRig(ag.name)}>
+                        {ag.name}
+                      </button>{" "}
+                      {ag.group && <span className="pill">{ag.group}</span>}{" "}
+                      {ag.online ? (
+                        <span className="good">
+                          ●{ag.pollLatencyMs != null ? ` ${ag.pollLatencyMs}ms` : ""}
+                        </span>
+                      ) : (
+                        <span className="bad">○ offline</span>
+                      )}{" "}
+                      {verMismatch && (
+                        <span className="warn" title={`Agent ${ag.version} vs dashboard ${data.version}`}>
+                          ⚠ v{ag.version}
+                        </span>
+                      )}
                     </div>
                     <div className="btns">
                       {Object.entries(ag.profiles).map(([k, n]) => (
@@ -892,6 +994,8 @@ export function App() {
             </table>
           </div>
         </div>
+
+        <WhatIfPanel data={data} />
 
         <div className="card span12">
           <div className="label">Ledger · payouts received &amp; realized net profit (valued at receipt)</div>

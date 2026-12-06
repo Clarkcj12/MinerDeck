@@ -10,6 +10,7 @@ import type {
   MinerAdapter,
   MinerContext,
   PoolAdapter,
+  PowerMeterAdapter,
   PriceAdapter,
   PriceStream,
 } from "@minerdeck/core";
@@ -23,6 +24,7 @@ export interface CollectorDeps {
   pool: PoolAdapter;
   price: PriceAdapter;
   sensors: GpuSensor[];
+  powerMeter?: PowerMeterAdapter | null;
   now?: () => number;
 }
 
@@ -69,8 +71,19 @@ export class Collectors {
     for (const s of this.d.sensors) s.stop?.();
   }
 
-  /** Swap pool/price adapters live after a Settings change without restarting the daemon. */
-  reloadAdapters(next: { pool?: PoolAdapter; price?: PriceAdapter }): void {
+  /** Swap pool/price/powerMeter adapters live after a Settings change without restarting the daemon. */
+  reloadAdapters(next: {
+    pool?: PoolAdapter;
+    price?: PriceAdapter;
+    powerMeter?: PowerMeterAdapter | null;
+  }): void {
+    if ("powerMeter" in next) {
+      this.d.powerMeter = next.powerMeter ?? null;
+      if (!this.d.powerMeter) {
+        this.d.state.local.wallWatts = null;
+        this.d.state.local.powerSource = "gpu";
+      }
+    }
     if (next.pool) {
       this.d.pool = next.pool;
       this.poolGen++;
@@ -125,7 +138,10 @@ export class Collectors {
           break;
         }
       }
-      const rawReadings = (await Promise.all(this.d.sensors.map((s) => s.read().catch(() => [])))).flat();
+      const [rawReadings, wallReading] = await Promise.all([
+        Promise.all(this.d.sensors.map((s) => s.read().catch(() => []))).then((xs) => xs.flat()),
+        this.d.powerMeter ? this.d.powerMeter.read(this.d.http).catch(() => null) : Promise.resolve(null),
+      ]);
       // Ensure unique sequential indices across multi-vendor sensors (e.g., NVIDIA + AMD).
       const sensorReadings =
         this.d.sensors.length > 1 ? rawReadings.map((g, idx) => ({ ...g, index: idx })) : rawReadings;
@@ -133,6 +149,8 @@ export class Collectors {
       state.local.devFee = found?.devFee ?? 0;
       if (found) state.local.activeProfile = found.key;
       state.local.gpus = sensorReadings.length ? sensorReadings : (found?.stats.gpus ?? []);
+      state.local.wallWatts = wallReading ? wallReading.watts : null;
+      state.local.powerSource = wallReading ? "wall" : "gpu";
       state.local.updatedAt = this.now;
       state.pushHistory(this.now);
       state.changed();

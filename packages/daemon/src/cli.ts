@@ -14,6 +14,7 @@ import {
   createAmdSmi,
   createNtfy,
   createPriceAdapter,
+  createSmartPlug,
   createTelegram,
   createWebhook,
   miners,
@@ -213,6 +214,7 @@ async function cmdAgent(store: Store, port: number): Promise<void> {
   const pool = pools[cfg.pool.adapter];
   if (!pool) throw new Error(`unknown pool adapter "${cfg.pool.adapter}"`);
   const price = createPriceAdapter(cfg.price.adapter, cfg.price.symbols);
+  const powerMeter = cfg.machine.powerMeter ? createSmartPlug(cfg.machine.powerMeter) : null;
   const collectors = new Collectors({
     state,
     http: httpGet,
@@ -221,6 +223,7 @@ async function cmdAgent(store: Store, port: number): Promise<void> {
     pool,
     price,
     sensors: makeLocalSensors(),
+    powerMeter,
   });
   const watchdog = new Watchdog({
     state,
@@ -308,6 +311,7 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
   if (!initialPool) throw new Error(`unknown pool adapter "${cfg.pool.adapter}"`);
   let pool = initialPool;
   let price = createPriceAdapter(cfg.price.adapter, cfg.price.symbols);
+  let powerMeter = cfg.machine.powerMeter ? createSmartPlug(cfg.machine.powerMeter) : null;
   const collectors = new Collectors({
     state,
     http: httpGet,
@@ -316,6 +320,7 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
     pool,
     price,
     sensors: makeLocalSensors(),
+    powerMeter,
   });
   const agents = new AgentPoller({ state, getSecrets: () => secrets });
   const watchdog = new Watchdog({
@@ -343,6 +348,23 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
       void agents.pollAll();
     },
   });
+  let hbTimer: NodeJS.Timeout | null = null;
+  const startHeartbeat = (c: Config) => {
+    if (hbTimer) {
+      clearInterval(hbTimer);
+      hbTimer = null;
+    }
+    if (!c.heartbeat) return;
+    const ping = () => {
+      const url = secrets.values?.[c.heartbeat!.urlSecret];
+      if (!url) return;
+      void fetch(url, { method: "GET", signal: AbortSignal.timeout(8_000) }).catch(() => undefined);
+    };
+    ping();
+    hbTimer = setInterval(ping, c.heartbeat.intervalSec * 1000);
+  };
+  startHeartbeat(cfg);
+
   let prevAdapterKey = JSON.stringify({
     pool: cfg.pool.adapter,
     price: cfg.price.adapter,
@@ -350,6 +372,7 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
     coin: cfg.coin,
     currency: cfg.currency,
   });
+  let prevMeterKey = JSON.stringify(cfg.machine.powerMeter ?? null);
   const server = new DashboardServer({
     state,
     ledger,
@@ -363,6 +386,13 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
     onConfigChanged: async (next) => {
       secrets = await store.loadSecrets();
       notifiers = makeNotifiers(next, secrets, (m) => state.log(m));
+      startHeartbeat(next);
+      const nextMeterKey = JSON.stringify(next.machine.powerMeter ?? null);
+      if (nextMeterKey !== prevMeterKey) {
+        prevMeterKey = nextMeterKey;
+        powerMeter = next.machine.powerMeter ? createSmartPlug(next.machine.powerMeter) : null;
+        collectors.reloadAdapters({ powerMeter });
+      }
       const nextKey = JSON.stringify({
         pool: next.pool.adapter,
         price: next.price.adapter,
@@ -378,6 +408,12 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
         price = nextPrice;
         collectors.reloadAdapters({ ...(nextPool ? { pool: nextPool } : {}), price: nextPrice });
       }
+    },
+    powerCycle: async () => {
+      if (!powerMeter?.powerCycle) throw new Error("no smart plug configured");
+      await powerMeter.powerCycle(httpGet);
+      state.log(`triggered 5s smart-plug power cycle (${powerMeter.displayName})`);
+      return "power-cycle triggered (5s)";
     },
     sendTestNotification: async () => {
       if (!notifiers.length) {
@@ -468,6 +504,7 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
     clearInterval(wdTimer);
     clearInterval(sampleTimer);
     clearInterval(payoutTimer);
+    if (hbTimer) clearInterval(hbTimer);
     collectors.stop();
     agents.stop();
     await server.close();

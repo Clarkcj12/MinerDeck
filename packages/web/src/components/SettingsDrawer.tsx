@@ -22,7 +22,16 @@ interface ProfileCfg {
 interface AgentCfg {
   name: string;
   url: string;
+  group?: string;
+  hardwareCost?: number;
   certFingerprint?: string;
+}
+
+interface PowerMeterCfg {
+  type: "shelly-gen1" | "shelly-gen2" | "tasmota";
+  url: string;
+  channel: number;
+  allowPowerCycle: boolean;
 }
 
 interface TouRuleCfg {
@@ -57,6 +66,9 @@ interface MinerDeckConfig {
   server: { port: number; remoteAccess: { enabled: boolean; allow: string[] } };
   machine: {
     name: string;
+    group?: string;
+    hardwareCost?: number;
+    powerMeter?: PowerMeterCfg;
     profiles: Record<string, ProfileCfg>;
     autostartProfile?: string;
     watchdog: {
@@ -90,6 +102,10 @@ interface MinerDeckConfig {
   >;
   alerts: {
     maxTempC: number;
+    maxMemTempC?: number;
+    minFanPct?: number;
+    maxRejectedPct?: number;
+    efficiencyDropPct?: number;
     hashrateDropPct: number;
     workerOfflineMinutes: number;
     priceMovePct: number;
@@ -160,6 +176,8 @@ function TempInput({
 export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
   const [tab, setTab] = useState<Tab>("economics");
   const [cfg, setCfg] = useState<MinerDeckConfig | null>(null);
+  const [savedCfgJson, setSavedCfgJson] = useState<string>("");
+  const [showDiff, setShowDiff] = useState(false);
   const [agentKeysPresent, setAgentKeysPresent] = useState<string[]>([]);
   const [canPersist, setCanPersist] = useState(true);
   const [canEdit, setCanEdit] = useState(true);
@@ -201,6 +219,7 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
         ) => {
           if (!d || epoch !== saveEpoch.current) return; // a save started since: this is stale
           setCfg(d.config);
+          setSavedCfgJson(JSON.stringify(d.config, null, 2));
           setAgentKeysPresent(d.agentKeysPresent);
           setCanPersist(d.canPersist);
           setCanEdit(d.canEdit ?? true);
@@ -368,7 +387,10 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
         setIssues(data.issues ?? [data.error ?? `Save failed (${res.status})`]);
         return;
       }
-      if (data.config) setCfg(data.config);
+      if (data.config) {
+        setCfg(data.config);
+        setSavedCfgJson(JSON.stringify(data.config, null, 2));
+      }
       if (data.agentKeysPresent) setAgentKeysPresent(data.agentKeysPresent);
       setNewAgentKeys({});
       setSavedMsg(canPersist ? "Saved & applied live." : "Applied live (demo mode — not persisted to disk).");
@@ -540,6 +562,148 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
                     onChange={(e) => setCfg({ ...cfg, machine: { ...cfg.machine, name: e.target.value } })}
                   />
                 </label>
+              </div>
+
+              <div className="form-grid">
+                <label>
+                  <span className="label">Rig group (optional)</span>
+                  <input
+                    placeholder="e.g. office, garage"
+                    value={cfg.machine.group ?? ""}
+                    onChange={(e) => {
+                      const nextM = { ...cfg.machine };
+                      if (e.target.value.trim()) nextM.group = e.target.value.trim();
+                      else delete nextM.group;
+                      setCfg({ ...cfg, machine: nextM });
+                    }}
+                  />
+                </label>
+                <label>
+                  <span className="label">Hardware cost ({currencySymbol(cfg.currency).trim()}, ROI)</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="10"
+                    placeholder="0"
+                    value={cfg.machine.hardwareCost ?? ""}
+                    onChange={(e) => {
+                      const nextM = { ...cfg.machine };
+                      const v = Number(e.target.value);
+                      if (e.target.value.trim() !== "" && Number.isFinite(v) && v >= 0)
+                        nextM.hardwareCost = v;
+                      else delete nextM.hardwareCost;
+                      setCfg({ ...cfg, machine: nextM });
+                    }}
+                  />
+                </label>
+              </div>
+
+              <div className="section-box">
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(cfg.machine.powerMeter)}
+                    onChange={(e) => {
+                      const nextM = { ...cfg.machine };
+                      if (e.target.checked) {
+                        nextM.powerMeter = {
+                          type: "shelly-gen2",
+                          url: "http://192.168.1.50",
+                          channel: 0,
+                          allowPowerCycle: false,
+                        };
+                      } else {
+                        delete nextM.powerMeter;
+                      }
+                      setCfg({ ...cfg, machine: nextM });
+                    }}
+                  />
+                  <span>Smart-plug wall power meter (Shelly / Tasmota)</span>
+                </label>
+                {cfg.machine.powerMeter && (
+                  <>
+                    <div className="form-grid" style={{ marginTop: 8 }}>
+                      <label>
+                        <span className="small">Plug type</span>
+                        <select
+                          value={cfg.machine.powerMeter.type}
+                          onChange={(e) =>
+                            setCfg({
+                              ...cfg,
+                              machine: {
+                                ...cfg.machine,
+                                powerMeter: {
+                                  ...cfg.machine.powerMeter!,
+                                  type: e.target.value as PowerMeterCfg["type"],
+                                },
+                              },
+                            })
+                          }
+                        >
+                          <option value="shelly-gen2">Shelly Plus (Gen2)</option>
+                          <option value="shelly-gen1">Shelly (Gen1)</option>
+                          <option value="tasmota">Tasmota</option>
+                        </select>
+                      </label>
+                      <label>
+                        <span className="small">Channel (0–3)</span>
+                        <input
+                          type="number"
+                          min="0"
+                          max="3"
+                          value={cfg.machine.powerMeter.channel}
+                          onChange={(e) =>
+                            setCfg({
+                              ...cfg,
+                              machine: {
+                                ...cfg.machine,
+                                powerMeter: {
+                                  ...cfg.machine.powerMeter!,
+                                  channel: Number(e.target.value) || 0,
+                                },
+                              },
+                            })
+                          }
+                        />
+                      </label>
+                    </div>
+                    <label style={{ marginTop: 6 }}>
+                      <span className="small">Plug HTTP URL</span>
+                      <input
+                        value={cfg.machine.powerMeter.url}
+                        placeholder="http://192.168.1.50"
+                        onChange={(e) =>
+                          setCfg({
+                            ...cfg,
+                            machine: {
+                              ...cfg.machine,
+                              powerMeter: { ...cfg.machine.powerMeter!, url: e.target.value },
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                    <label className="check-row" style={{ marginTop: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={cfg.machine.powerMeter.allowPowerCycle}
+                        onChange={(e) =>
+                          setCfg({
+                            ...cfg,
+                            machine: {
+                              ...cfg.machine,
+                              powerMeter: {
+                                ...cfg.machine.powerMeter!,
+                                allowPowerCycle: e.target.checked,
+                              },
+                            },
+                          })
+                        }
+                      />
+                      <span className="small">Allow 5-second hard power-cycle from dashboard</span>
+                    </label>
+                  </>
+                )}
               </div>
 
               <label>
@@ -765,6 +929,74 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
                       onChange={(e) =>
                         setCfg({ ...cfg, alerts: { ...cfg.alerts, priceMovePct: Number(e.target.value) } })
                       }
+                    />
+                  </label>
+                  <label>
+                    <span className="small">Max VRAM temp (°{unit}, opt.)</span>
+                    <input
+                      type="number"
+                      step="any"
+                      placeholder="off"
+                      value={
+                        cfg.alerts.maxMemTempC != null ? tempInputValue(cfg.alerts.maxMemTempC, unit) : ""
+                      }
+                      onChange={(e) => {
+                        const nextAl = { ...cfg.alerts };
+                        const n = Number(e.target.value);
+                        if (e.target.value.trim() !== "" && Number.isFinite(n)) {
+                          nextAl.maxMemTempC = tempFromInput(n, unit);
+                        } else {
+                          delete nextAl.maxMemTempC;
+                        }
+                        setCfg({ ...cfg, alerts: nextAl });
+                      }}
+                    />
+                  </label>
+                  <label>
+                    <span className="small">Min fan % when hot (opt.)</span>
+                    <input
+                      type="number"
+                      placeholder="off (e.g. 15)"
+                      value={cfg.alerts.minFanPct ?? ""}
+                      onChange={(e) => {
+                        const nextAl = { ...cfg.alerts };
+                        const v = optInt(e.target.value);
+                        if (v !== undefined) nextAl.minFanPct = v;
+                        else delete nextAl.minFanPct;
+                        setCfg({ ...cfg, alerts: nextAl });
+                      }}
+                    />
+                  </label>
+                  <label>
+                    <span className="small">Max rejected shares % (opt.)</span>
+                    <input
+                      type="number"
+                      step="any"
+                      placeholder="off (e.g. 5)"
+                      value={cfg.alerts.maxRejectedPct ?? ""}
+                      onChange={(e) => {
+                        const nextAl = { ...cfg.alerts };
+                        const n = Number(e.target.value);
+                        if (e.target.value.trim() !== "" && Number.isFinite(n)) nextAl.maxRejectedPct = n;
+                        else delete nextAl.maxRejectedPct;
+                        setCfg({ ...cfg, alerts: nextAl });
+                      }}
+                    />
+                  </label>
+                  <label>
+                    <span className="small">Efficiency drop % (H/W, opt.)</span>
+                    <input
+                      type="number"
+                      step="any"
+                      placeholder="off (e.g. 15)"
+                      value={cfg.alerts.efficiencyDropPct ?? ""}
+                      onChange={(e) => {
+                        const nextAl = { ...cfg.alerts };
+                        const n = Number(e.target.value);
+                        if (e.target.value.trim() !== "" && Number.isFinite(n)) nextAl.efficiencyDropPct = n;
+                        else delete nextAl.efficiencyDropPct;
+                        setCfg({ ...cfg, alerts: nextAl });
+                      }}
                     />
                   </label>
                 </div>
@@ -1505,10 +1737,41 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
         )}
         {savedMsg && <div className="good small">{savedMsg}</div>}
 
+        {showDiff && (
+          <div className="section-box" style={{ maxHeight: 180, overflow: "auto" }}>
+            <div className="label">Config diff preview</div>
+            {(() => {
+              const before = savedCfgJson.split("\n");
+              const after = JSON.stringify(cfg, null, 2).split("\n");
+              const maxLen = Math.max(before.length, after.length);
+              const changed: Array<{ kind: "+" | "-"; line: string }> = [];
+              for (let i = 0; i < maxLen; i++) {
+                if (before[i] !== after[i]) {
+                  if (before[i] !== undefined) changed.push({ kind: "-", line: before[i]! });
+                  if (after[i] !== undefined) changed.push({ kind: "+", line: after[i]! });
+                }
+              }
+              if (!changed.length) return <div className="small">No unsaved changes.</div>;
+              return (
+                <pre className="diff-pre">
+                  {changed.slice(0, 60).map((c, i) => (
+                    <div key={i} className={c.kind === "+" ? "good" : "bad"}>
+                      {c.kind} {c.line}
+                    </div>
+                  ))}
+                </pre>
+              );
+            })()}
+          </div>
+        )}
+
         <div className="drawer-foot">
           <div style={{ display: "flex", gap: 8 }}>
             <button type="button" onClick={onClose}>
               Close
+            </button>
+            <button type="button" onClick={() => setShowDiff((v) => !v)}>
+              {showDiff ? "Hide diff" : "Diff"}
             </button>
             <button type="button" onClick={exportConfigJson}>
               Export JSON

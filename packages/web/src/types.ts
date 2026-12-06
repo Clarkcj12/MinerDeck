@@ -33,16 +33,28 @@ export interface MinerStats {
 export interface MachineView {
   name: string;
   worker: string | null;
+  group?: string | null;
   source: "local" | "agent" | "pool";
   miner: string | null;
   hashrate: number;
   watts: number | null;
+  gpuWatts?: number | null;
+  powerSource?: "wall" | "gpu";
+  efficiencyHw?: number | null;
   tempC: number | null;
   coinsPerDay: number;
   revenuePerDay: number;
   powerCostPerDay: number | null;
   profitPerDay: number | null;
   breakEven: number | null;
+}
+
+export interface HardwareRoi {
+  cost: number;
+  recovered: number;
+  remaining: number;
+  pctRecovered: number;
+  paybackDays: number | null;
 }
 
 export interface WorkerStats {
@@ -124,6 +136,7 @@ export interface TuneRunSummary {
 
 export interface AgentView {
   name: string;
+  group?: string | null;
   online: boolean;
   profiles: Record<string, string>;
   activeProfile: string | null;
@@ -133,6 +146,15 @@ export interface AgentView {
   autoStopReason: string | null;
   tune?: TuneProgress | null;
   alerts?: string[];
+  protocolVersion?: number;
+  version?: string | null;
+  uptimeSec?: number | null;
+  pollLatencyMs?: number | null;
+  clockSkewMs?: number | null;
+  wallWatts?: number | null;
+  powerSource?: "wall" | "gpu";
+  gpus?: GpuReading[];
+  miner?: MinerStats | null;
 }
 
 export interface AuditEntry {
@@ -184,6 +206,8 @@ export interface DashboardPayload {
     miner: MinerStats | null;
     devFee: number;
     gpus: GpuReading[];
+    wallWatts?: number | null;
+    powerSource?: "wall" | "gpu";
     activeProfile: string | null;
     profiles: Record<string, string>;
   };
@@ -224,6 +248,12 @@ export interface DashboardPayload {
     projKwh: number;
     projCost: number;
   };
+  version?: string;
+  protocolVersion?: number;
+  uptimeSec?: number;
+  groups?: string[];
+  powerCycleAvailable?: boolean;
+  hardwareRoi?: HardwareRoi | null;
 }
 
 export interface LedgerChartPoint {

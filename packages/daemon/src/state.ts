@@ -18,6 +18,9 @@ import {
 } from "@minerdeck/core";
 import type { TuneProgress } from "./autotune.js";
 
+export const DAEMON_VERSION = "0.1.0-dev";
+export const AGENT_PROTOCOL_VERSION = 1;
+
 export interface HistoryPoint {
   t: number;
   hashrate: number;
@@ -38,6 +41,14 @@ export interface AgentReport {
   autoStopReason?: string | null;
   tune?: TuneProgress | null;
   alerts?: string[];
+  protocolVersion?: number;
+  version?: string;
+  uptimeSec?: number;
+  sentAt?: number;
+  pollLatencyMs?: number;
+  clockSkewMs?: number;
+  wallWatts?: number | null;
+  powerSource?: "wall" | "gpu";
   seenAt: number;
 }
 
@@ -49,10 +60,14 @@ export interface EventEntry {
 export interface MachineView {
   name: string;
   worker: string | null;
+  group?: string | null;
   source: "local" | "agent" | "pool";
   miner: string | null;
   hashrate: number;
   watts: number | null;
+  gpuWatts?: number | null;
+  powerSource?: "wall" | "gpu";
+  efficiencyHw?: number | null;
   tempC: number | null;
   coinsPerDay: number;
   revenuePerDay: number;
@@ -62,10 +77,13 @@ export interface MachineView {
 }
 
 export class State extends EventEmitter {
+  readonly startedAt = Date.now();
   local = {
     miner: null as MinerStats | null,
     devFee: 0,
     gpus: [] as GpuReading[],
+    wallWatts: null as number | null,
+    powerSource: "gpu" as "wall" | "gpu",
     activeProfile: null as string | null,
     updatedAt: 0,
   };
@@ -125,7 +143,8 @@ export class State extends EventEmitter {
   pushHistory(now = Date.now()): void {
     const m = this.local.miner;
     if (!m) return;
-    const pt: HistoryPoint = { t: now, hashrate: m.hashrate, watts: totalWatts(this.local.gpus) };
+    const watts = this.local.wallWatts ?? totalWatts(this.local.gpus);
+    const pt: HistoryPoint = { t: now, hashrate: m.hashrate, watts };
     this.historyBuf.push(pt);
     this.lastHistoryPoint = pt;
     const cutoff = now - 3_600_000;
@@ -153,29 +172,42 @@ export class State extends EventEmitter {
     const covered = new Set<string>();
     const localWorker = c.machine.profiles[this.local.activeProfile ?? ""]?.worker ?? null;
     if (this.local.miner) {
-      const watts = totalWatts(this.local.gpus);
+      const gpuWatts = totalWatts(this.local.gpus);
+      const watts = this.local.wallWatts ?? gpuWatts;
+      const powerSource: "wall" | "gpu" = this.local.wallWatts != null ? "wall" : "gpu";
       machines.push({
         name: c.machine.name,
         worker: localWorker,
+        group: c.machine.group ?? null,
         source: "local",
         miner: this.local.miner.miner,
         hashrate: this.local.miner.hashrate,
         watts,
+        gpuWatts,
+        powerSource,
+        efficiencyHw: watts && watts > 0 ? this.local.miner.hashrate / watts : null,
         tempC: maxTemp(this.local.gpus),
         ...econ(this.local.miner.hashrate, watts, this.local.devFee),
       });
       if (localWorker) covered.add(localWorker);
     }
+    const agentGroupByName = new Map(c.agents.map((ag) => [ag.name, ag.group ?? null]));
     for (const a of this.agents.values()) {
       if (!a.miner || now.getTime() - a.seenAt > 30_000) continue;
-      const watts = totalWatts(a.gpus);
+      const gpuWatts = totalWatts(a.gpus);
+      const watts = a.wallWatts ?? gpuWatts;
+      const powerSource: "wall" | "gpu" = a.wallWatts != null ? "wall" : "gpu";
       machines.push({
         name: a.name,
         worker: a.worker,
+        group: agentGroupByName.get(a.name) ?? null,
         source: "agent",
         miner: a.miner.miner,
         hashrate: a.miner.hashrate,
         watts,
+        gpuWatts,
+        powerSource,
+        efficiencyHw: watts && watts > 0 ? a.miner.hashrate / watts : null,
         tempC: maxTemp(a.gpus),
         ...econ(a.miner.hashrate, watts, a.devFee),
       });
@@ -242,6 +274,7 @@ export class State extends EventEmitter {
       },
       agents: [...this.agents.values()].map((a) => ({
         name: a.name,
+        group: agentGroupByName.get(a.name) ?? null,
         online: now.getTime() - a.seenAt < 30_000,
         profiles: a.profiles,
         activeProfile: a.activeProfile,
@@ -251,6 +284,15 @@ export class State extends EventEmitter {
         autoStopReason: a.autoStopReason ?? null,
         tune: a.tune ?? null,
         alerts: a.alerts ?? [],
+        protocolVersion: a.protocolVersion ?? 1,
+        version: a.version ?? null,
+        uptimeSec: a.uptimeSec ?? null,
+        pollLatencyMs: a.pollLatencyMs ?? null,
+        clockSkewMs: a.clockSkewMs ?? null,
+        wallWatts: a.wallWatts ?? null,
+        powerSource: a.powerSource ?? "gpu",
+        gpus: a.gpus,
+        miner: a.miner,
       })),
       ...(includeHistory ? { history: this.history } : { historyPoint: this.lastHistoryPoint }),
       alerts: this.alerts,

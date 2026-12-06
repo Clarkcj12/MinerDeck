@@ -26,6 +26,14 @@ export {
 export { createAmdSmi, parseRocmSmiJson } from "./sensors/amd-smi.js";
 export { createNtfy, type Post } from "./notifiers/ntfy.js";
 export { createTelegram, createWebhook } from "./notifiers/webhook.js";
+export {
+  createSmartPlug,
+  parseShellyGen1,
+  parseShellyGen2,
+  parseTasmota,
+  type SmartPlugOptions,
+  type SmartPlugType,
+} from "./power/smartplug.js";
 export { parseHashrate } from "./util.js";
 
 /** Built-in adapters by id. */
