@@ -7,6 +7,7 @@
  *     session cookie, plus per-session CSRF token and Origin/Host checks.
  */
 import { ConfigError, coinsPerDay, monthProjectionKwh, parseConfig, type Config } from "@minerdeck/core";
+import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -25,6 +26,7 @@ import {
 } from "./auth.js";
 import type { Autotune } from "./autotune.js";
 import type { Ledger, PayoutRow, PeriodTotal, PoolAudit } from "./ledger.js";
+import { renderMetrics } from "./metrics.js";
 import type { PairingManager } from "./pairing.js";
 import type { ProcessManager } from "./process.js";
 import type { State } from "./state.js";
@@ -256,6 +258,11 @@ export class DashboardServer {
     const session = this.sessions.get(cookies[COOKIE_NAME]);
     const authenticated = kind === "local" || session !== null;
     const expectedCsrf = kind === "local" ? this.sessions.localCsrf : (session?.csrf ?? null);
+
+    if (pathname === "/metrics") {
+      this.serveMetrics(req, res, kind, session !== null);
+      return;
+    }
 
     // Public auth status & login (allowed for allowed-CIDR remote clients before login)
     if (req.method === "GET" && pathname === "/api/auth/status") {
@@ -579,6 +586,50 @@ export class DashboardServer {
     }
 
     sendJson(res, 404, { error: "not found" });
+  }
+
+  /**
+   * Prometheus scrape endpoint. Localhost needs nothing more (the Host check above still applies).
+   * Remote clients must already be inside remoteAccess.allow and then present either a dashboard
+   * session or `Authorization: Bearer <token>` matching secrets.metricsTokenHash.
+   */
+  private serveMetrics(
+    req: IncomingMessage,
+    res: ServerResponse,
+    kind: Exclude<ClientKind, null>,
+    hasSession: boolean,
+  ): void {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { Allow: "GET, HEAD", "Content-Type": "text/plain; charset=utf-8" });
+      res.end("method not allowed\n");
+      return;
+    }
+    if (kind === "remote" && !hasSession) {
+      const auth = req.headers.authorization ?? "";
+      const m = /^Bearer\s+(\S+)\s*$/i.exec(auth);
+      const want = this.d.getSecrets().metricsTokenHash;
+      const got = m ? createHash("sha256").update(m[1]!).digest("hex") : "";
+      if (!want || !m || !safeEqual(got, want)) {
+        res.writeHead(401, {
+          "WWW-Authenticate": 'Bearer realm="minerdeck"',
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+        });
+        res.end(
+          want
+            ? "invalid or missing bearer token\n"
+            : "run `minerdeck metrics-token` to enable remote scraping\n",
+        );
+        return;
+      }
+    }
+    const body = Buffer.from(renderMetrics(this.d.state), "utf8");
+    res.writeHead(200, {
+      "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
+      "Content-Length": String(body.length),
+      "Cache-Control": "no-store",
+    });
+    res.end(req.method === "HEAD" ? undefined : body);
   }
 
   private async serveStatic(res: ServerResponse, pathname: string): Promise<void> {
