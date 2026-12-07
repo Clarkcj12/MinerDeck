@@ -22,6 +22,12 @@ MinerDeck starts processes and can change GPU clocks, so it is treated as privil
 - **Never put a reverse proxy on the same PC.** Anything connecting from `127.0.0.1`/`::1` is
   treated as local: no password, and full settings access. A proxy on the same machine (nginx,
   Caddy, `tailscale serve`, a tunnel client) would hand that to everyone who reaches the proxy.
+- **Metrics** (`GET /metrics`, for Prometheus) are read-only. Localhost needs no token. A remote
+  client must be inside the remote-access allowlist and send either a dashboard session or the
+  bearer token from `minerdeck metrics-token` (32 random bytes; only its SHA-256 is stored in
+  `secrets.json`). Metrics never include wallet addresses, keys or free-text error messages, but
+  they do reveal machine names, GPU models, hashrate and earnings, so treat the token like a
+  read-only password. Like remote access, it is plain HTTP: prefer Tailscale.
 - **Agents** (other rigs) always talk over HTTPS with a pinned self-signed certificate and a
   per-agent key.
 - **Pairing** (`irm http://…/p/CODE | iex`) runs a temporary single-use server for 10 minutes,

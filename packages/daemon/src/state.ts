@@ -17,14 +17,21 @@ import {
   type WorkerStats,
 } from "@minerdeck/core";
 import type { TuneProgress } from "./autotune.js";
+import { VERSION } from "./version.js";
 
-export const DAEMON_VERSION = "0.1.0-dev";
+export const DAEMON_VERSION = VERSION;
 export const AGENT_PROTOCOL_VERSION = 1;
 
 export interface HistoryPoint {
   t: number;
   hashrate: number;
   watts: number | null;
+}
+
+export const AGENT_FRESH_MS = 30_000;
+
+export function isAgentFresh(seenAt: number, nowMs: number): boolean {
+  return nowMs - seenAt <= AGENT_FRESH_MS;
 }
 
 export interface AgentReport {
@@ -49,6 +56,8 @@ export interface AgentReport {
   clockSkewMs?: number;
   wallWatts?: number | null;
   powerSource?: "wall" | "gpu";
+  /** The user pressed Stop on that rig (optional: older agents don't report it). */
+  userStopped?: boolean;
   seenAt: number;
 }
 
@@ -193,7 +202,7 @@ export class State extends EventEmitter {
     }
     const agentGroupByName = new Map(c.agents.map((ag) => [ag.name, ag.group ?? null]));
     for (const a of this.agents.values()) {
-      if (!a.miner || now.getTime() - a.seenAt > 30_000) continue;
+      if (!a.miner || !isAgentFresh(a.seenAt, now.getTime())) continue;
       const gpuWatts = totalWatts(a.gpus);
       const watts = a.wallWatts ?? gpuWatts;
       const powerSource: "wall" | "gpu" = a.wallWatts != null ? "wall" : "gpu";
@@ -275,7 +284,7 @@ export class State extends EventEmitter {
       agents: [...this.agents.values()].map((a) => ({
         name: a.name,
         group: agentGroupByName.get(a.name) ?? null,
-        online: now.getTime() - a.seenAt < 30_000,
+        online: isAgentFresh(a.seenAt, now.getTime()),
         profiles: a.profiles,
         activeProfile: a.activeProfile,
         busy: a.busy,

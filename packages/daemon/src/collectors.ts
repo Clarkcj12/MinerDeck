@@ -35,9 +35,10 @@ export class Collectors {
   private streamAliveAt = 0;
   private backoffMs = 2000;
   private stopped = false;
-  private localInFlight = false;
-  private poolInFlight = false;
-  private priceInFlight = false;
+  /** One run of each poll at a time, so a slow older run can't land after (and overwrite) a newer one. */
+  private localRun: Promise<void> | null = null;
+  private poolRun: Promise<void> | null = null;
+  private priceRun: Promise<void> | null = null;
   private poolGen = 0;
   private priceGen = 0;
   private lastRestPriceAt = 0;
@@ -87,10 +88,12 @@ export class Collectors {
     if (next.pool) {
       this.d.pool = next.pool;
       this.poolGen++;
+      this.poolRun = null;
     }
     if (next.price) {
       this.d.price = next.price;
       this.priceGen++;
+      this.priceRun = null;
       this.lastRestPriceAt = 0;
       if (this.reconnectTimer) {
         clearTimeout(this.reconnectTimer);
@@ -111,77 +114,79 @@ export class Collectors {
   }
 
   /** Which profile's miner to read: the active one, else try each configured profile. */
-  async tickLocal(): Promise<void> {
-    if (this.localInFlight) return;
-    this.localInFlight = true;
-    try {
-      const { state, miners } = this.d;
-      const profiles = state.config.machine.profiles;
-      const order = [state.local.activeProfile, ...Object.keys(profiles)].filter(
-        (k, i, a): k is string => !!k && a.indexOf(k) === i && k in profiles,
-      );
-      let found = null;
-      for (const key of order) {
-        const p = profiles[key]!;
-        const adapter = miners[p.miner];
-        if (!adapter) continue;
-        const stats = await adapter
-          .read({
-            http: this.d.http,
-            apiPort: p.apiPort,
-            readTail: this.d.readTail,
-            ...(p.logPath ? { logPath: p.logPath } : {}),
-          })
-          .catch(() => null);
-        if (stats) {
-          found = { key, stats, devFee: adapter.devFee(p.pool) };
-          break;
-        }
-      }
-      const [rawReadings, wallReading] = await Promise.all([
-        Promise.all(this.d.sensors.map((s) => s.read().catch(() => []))).then((xs) => xs.flat()),
-        this.d.powerMeter ? this.d.powerMeter.read(this.d.http).catch(() => null) : Promise.resolve(null),
-      ]);
-      // Ensure unique sequential indices across multi-vendor sensors (e.g., NVIDIA + AMD).
-      const sensorReadings =
-        this.d.sensors.length > 1 ? rawReadings.map((g, idx) => ({ ...g, index: idx })) : rawReadings;
-      state.local.miner = found?.stats ?? null;
-      state.local.devFee = found?.devFee ?? 0;
-      if (found) state.local.activeProfile = found.key;
-      state.local.gpus = sensorReadings.length ? sensorReadings : (found?.stats.gpus ?? []);
-      state.local.wallWatts = wallReading ? wallReading.watts : null;
-      state.local.powerSource = wallReading ? "wall" : "gpu";
-      state.local.updatedAt = this.now;
-      state.pushHistory(this.now);
-      state.changed();
-    } finally {
-      this.localInFlight = false;
-    }
+  tickLocal(): Promise<void> {
+    const run = (this.localRun ??= this.readLocal().finally(() => {
+      if (this.localRun === run) this.localRun = null;
+    }));
+    return run;
   }
 
-  async tickPool(): Promise<void> {
-    if (this.poolInFlight) return;
-    this.poolInFlight = true;
-    const gen = this.poolGen;
-    try {
-      const { state, pool, http } = this.d;
-      const { coin, wallet } = state.config;
-      try {
-        const [network, account, workers] = await Promise.all([
-          pool.network(coin, http),
-          pool.account(coin, wallet, http),
-          pool.workers(coin, wallet, http),
-        ]);
-        if (gen !== this.poolGen) return; // adapter swapped while in flight
-        Object.assign(state.pool, { network, account, workers, error: null, updatedAt: this.now });
-      } catch (e) {
-        if (gen !== this.poolGen) return;
-        state.pool.error = `${pool.displayName} unavailable: ${(e as Error).message}`;
+  private async readLocal(): Promise<void> {
+    const { state, miners } = this.d;
+    const profiles = state.config.machine.profiles;
+    const order = [state.local.activeProfile, ...Object.keys(profiles)].filter(
+      (k, i, a): k is string => !!k && a.indexOf(k) === i && k in profiles,
+    );
+    let found = null;
+    for (const key of order) {
+      const p = profiles[key]!;
+      const adapter = miners[p.miner];
+      if (!adapter) continue;
+      const stats = await adapter
+        .read({
+          http: this.d.http,
+          apiPort: p.apiPort,
+          readTail: this.d.readTail,
+          ...(p.logPath ? { logPath: p.logPath } : {}),
+        })
+        .catch(() => null);
+      if (stats) {
+        found = { key, stats, devFee: adapter.devFee(p.pool) };
+        break;
       }
-      state.changed();
-    } finally {
-      this.poolInFlight = false;
     }
+    const [rawReadings, wallReading] = await Promise.all([
+      Promise.all(this.d.sensors.map((s) => s.read().catch(() => []))).then((xs) => xs.flat()),
+      this.d.powerMeter ? this.d.powerMeter.read(this.d.http).catch(() => null) : Promise.resolve(null),
+    ]);
+    // Ensure unique sequential indices across multi-vendor sensors (e.g., NVIDIA + AMD).
+    const sensorReadings =
+      this.d.sensors.length > 1 ? rawReadings.map((g, idx) => ({ ...g, index: idx })) : rawReadings;
+    state.local.miner = found?.stats ?? null;
+    state.local.devFee = found?.devFee ?? 0;
+    if (found) state.local.activeProfile = found.key;
+    state.local.gpus = sensorReadings.length ? sensorReadings : (found?.stats.gpus ?? []);
+    state.local.wallWatts = wallReading ? wallReading.watts : null;
+    state.local.powerSource = wallReading ? "wall" : "gpu";
+    state.local.updatedAt = this.now;
+    state.pushHistory(this.now);
+    state.changed();
+  }
+
+  tickPool(): Promise<void> {
+    const run = (this.poolRun ??= this.readPool().finally(() => {
+      if (this.poolRun === run) this.poolRun = null;
+    }));
+    return run;
+  }
+
+  private async readPool(): Promise<void> {
+    const gen = this.poolGen;
+    const { state, pool, http } = this.d;
+    const { coin, wallet } = state.config;
+    try {
+      const [network, account, workers] = await Promise.all([
+        pool.network(coin, http),
+        pool.account(coin, wallet, http),
+        pool.workers(coin, wallet, http),
+      ]);
+      if (gen !== this.poolGen) return; // adapter swapped while in flight
+      Object.assign(state.pool, { network, account, workers, error: null, updatedAt: this.now });
+    } catch (e) {
+      if (gen !== this.poolGen) return;
+      state.pool.error = `${pool.displayName} unavailable: ${(e as Error).message}`;
+    }
+    state.changed();
   }
 
   private symbol(): string | null {
@@ -228,35 +233,36 @@ export class Collectors {
   }
 
   /** REST spot price when the stream hasn't spoken for 30 s (or 60 s cadence for REST-only adapters). */
-  async tickPriceFallback(): Promise<void> {
-    if (this.priceInFlight) return;
+  tickPriceFallback(): Promise<void> {
+    const run = (this.priceRun ??= this.readPriceFallback().finally(() => {
+      if (this.priceRun === run) this.priceRun = null;
+    }));
+    return run;
+  }
+
+  private async readPriceFallback(): Promise<void> {
     const { state, price, http } = this.d;
     if (this.stream && this.now - this.streamAliveAt < 30_000 && state.price.quote) return;
     // REST-only adapters (like CoinGecko) are polled at most every 60s to respect public rate limits.
     if (!price.stream && this.lastRestPriceAt > 0 && this.now - this.lastRestPriceAt < 60_000) return;
-    this.priceInFlight = true;
     const gen = this.priceGen;
-    try {
-      const sym = this.symbol();
-      if (!sym) {
-        state.price.error ??= `${price.displayName} doesn't list ${state.config.coin}; set price.symbols in the config`;
-        state.changed();
-        return;
-      }
-      try {
-        const q = await price.spot(sym, http);
-        if (gen !== this.priceGen) return; // adapter swapped while in flight
-        state.price.quote = q;
-        state.price.live = false;
-        state.price.error = null;
-        this.lastRestPriceAt = this.now;
-      } catch (e) {
-        if (gen !== this.priceGen) return;
-        state.price.error = `${price.displayName}: ${(e as Error).message}`;
-      }
+    const sym = this.symbol();
+    if (!sym) {
+      state.price.error ??= `${price.displayName} doesn't list ${state.config.coin}; set price.symbols in the config`;
       state.changed();
-    } finally {
-      this.priceInFlight = false;
+      return;
     }
+    try {
+      const q = await price.spot(sym, http);
+      if (gen !== this.priceGen) return; // adapter swapped while in flight
+      state.price.quote = q;
+      state.price.live = false;
+      state.price.error = null;
+      this.lastRestPriceAt = this.now;
+    } catch (e) {
+      if (gen !== this.priceGen) return;
+      state.price.error = `${price.displayName}: ${(e as Error).message}`;
+    }
+    state.changed();
   }
 }
