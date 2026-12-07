@@ -98,6 +98,45 @@
             "months"
           ],
           "additionalProperties": false
+        },
+        "tou": {
+          "maxItems": 24,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "days": {
+                "maxItems": 7,
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 6
+                }
+              },
+              "startHour": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 23
+              },
+              "endHour": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 24
+              },
+              "pricePerKwh": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 5
+              }
+            },
+            "required": [
+              "startHour",
+              "endHour",
+              "pricePerKwh"
+            ],
+            "additionalProperties": false
+          }
         }
       },
       "required": [
@@ -386,6 +425,57 @@
             }
           },
           "additionalProperties": false
+        },
+        "schedules": {
+          "default": [],
+          "maxItems": 24,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "days": {
+                "maxItems": 7,
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 6
+                }
+              },
+              "startHour": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 23
+              },
+              "endHour": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 24
+              },
+              "action": {
+                "type": "string",
+                "enum": [
+                  "pause",
+                  "profile"
+                ]
+              },
+              "profile": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "startHour",
+              "endHour",
+              "action"
+            ],
+            "additionalProperties": false
+          }
         }
       },
       "required": [
@@ -441,6 +531,53 @@
               },
               "topicSecret": {
                 "default": "ntfyTopic",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "webhook"
+              },
+              "format": {
+                "default": "generic",
+                "type": "string",
+                "enum": [
+                  "generic",
+                  "discord",
+                  "slack"
+                ]
+              },
+              "urlSecret": {
+                "default": "webhookUrl",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "telegram"
+              },
+              "botTokenSecret": {
+                "default": "telegramBotToken",
+                "type": "string"
+              },
+              "chatIdSecret": {
+                "default": "telegramChatId",
                 "type": "string"
               }
             },
@@ -519,6 +656,24 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 9007199254740991
+          }
+        },
+        "powerLimitW": {
+          "maxItems": 6,
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000
+          }
+        },
+        "memLockMHz": {
+          "maxItems": 6,
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 30000
           }
         },
         "warmupSec": {

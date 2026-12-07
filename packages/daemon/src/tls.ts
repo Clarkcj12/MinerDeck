@@ -1,16 +1,22 @@
 /**
  * Pure-Node self-signed X.509 v3 certificate generator (ECDSA P-256 + SHA-256) and
- * fingerprint-pinned HTTPS client for agent communication — zero external dependencies,
- * no openssl binary required on Windows or Linux.
+ * fingerprint-pinned HTTPS client (with optional keep-alive connection pooling) for agent
+ * communication — zero external dependencies, no openssl binary required on Windows or Linux.
  */
 import { X509Certificate, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
+import https from "node:https";
 import { isIP } from "node:net";
 import { platform } from "node:os";
 import path from "node:path";
 import tls from "node:tls";
 import { safeEqual } from "./auth.js";
+
+/** Strip URL brackets from IPv6 literals (e.g. "[fd7a::1]" -> "fd7a::1"). */
+export function stripIpv6Brackets(host: string): string {
+  return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
 
 // ------------------------------------------------------------------ minimal ASN.1 DER
 function derLen(n: number): Buffer {
@@ -116,13 +122,114 @@ export async function loadOrCreateAgentCert(
     const [certPem, keyPem] = await Promise.all([readFile(certPath, "utf8"), readFile(keyPath, "utf8")]);
     const parsed = new X509Certificate(certPem);
     return { certPem, keyPem, fingerprint256: parsed.fingerprint256 };
-  } catch {
+  } catch (e) {
+    // Only generate a new cert when files don't exist yet; never silently rotate fingerprints on
+    // transient locks, EACCES, or corrupt files (which would break pinning on all dashboards).
+    if ((e as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+      throw new Error(`failed to load agent TLS cert/key in ${dataDir}: ${(e as Error).message}`, {
+        cause: e,
+      });
+    }
     const cert = generateSelfSignedCert(commonName);
     await mkdir(dataDir, { recursive: true });
     await writeFile(certPath, cert.certPem, { encoding: "utf8", mode: 0o644 });
     await writeFile(keyPath, cert.keyPem, { encoding: "utf8", mode: 0o600 });
     if (platform() !== "win32") await chmod(keyPath, 0o600);
     return cert;
+  }
+}
+
+/**
+ * Custom https.Agent that verifies the peer's SHA-256 certificate fingerprint on every new TLS
+ * connection *before* returning the socket to Node's HTTP pool (so X-Agent-Key is never sent
+ * to an unverified peer, even on keep-alive pooled connections).
+ */
+class PinnedHttpsAgent extends https.Agent {
+  constructor(
+    private readonly expectedFp: string,
+    private readonly handshakeTimeoutMs = 6000,
+  ) {
+    super({ keepAlive: true, keepAliveMsecs: 15_000, maxSockets: 2 });
+  }
+
+  override createConnection(
+    options: https.RequestOptions,
+    callback?: (err: Error | null, stream: tls.TLSSocket) => void,
+  ): tls.TLSSocket | null {
+    const rawHost = String(options.host ?? options.hostname ?? "127.0.0.1");
+    const host = stripIpv6Brackets(rawHost);
+    const port = Number(options.port ?? 443);
+    // Deliberately do NOT forward `options.session` (TLS session resumption): resumed TLS 1.2
+    // sessions may return an empty getPeerCertificate(), which would break strict pin verification.
+    const sock = tls.connect({
+      host,
+      port,
+      ...(isIP(host) ? {} : { servername: host }),
+      rejectUnauthorized: false,
+    });
+    const fp = this.expectedFp;
+    let settled = false;
+    const timer = setTimeout(() => {
+      done(new Error("agent TLS handshake timed out"));
+    }, this.handshakeTimeoutMs);
+    const done = (err: Error | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) {
+        sock.destroy(err);
+        callback?.(err, sock);
+      } else {
+        callback?.(null, sock);
+      }
+    };
+    sock.once("error", (err) => done(err));
+    sock.once("secureConnect", () => {
+      const actual = (sock.getPeerCertificate(false).fingerprint256 ?? "").toUpperCase();
+      if (!actual || !safeEqual(actual, fp)) {
+        done(
+          new Error(
+            `agent certificate fingerprint mismatch (got ${actual || "none"}) — re-pair this agent if its cert changed`,
+          ),
+        );
+        return;
+      }
+      done(null);
+    });
+    // Return null so http.Agent waits for callback(null, sock) after fingerprint verification!
+    return callback ? null : sock;
+  }
+}
+
+/**
+ * Pool of keep-alive `PinnedHttpsAgent` instances keyed by `(origin, expectedFingerprint)`.
+ */
+export class PinnedAgentPool {
+  private agents = new Map<string, https.Agent>();
+
+  get(origin: string, expectedFp: string, handshakeTimeoutMs = 6000): https.Agent {
+    const key = `${origin}|${expectedFp}`;
+    let ag = this.agents.get(key);
+    if (!ag) {
+      ag = new PinnedHttpsAgent(expectedFp, handshakeTimeoutMs);
+      this.agents.set(key, ag);
+    }
+    return ag;
+  }
+
+  /** Destroy pooled agents whose `origin|fingerprint` is no longer in `activeKeys`. */
+  prune(activeKeys: Set<string>): void {
+    for (const [key, ag] of this.agents) {
+      if (!activeKeys.has(key)) {
+        ag.destroy();
+        this.agents.delete(key);
+      }
+    }
+  }
+
+  destroy(): void {
+    for (const ag of this.agents.values()) ag.destroy();
+    this.agents.clear();
   }
 }
 
@@ -133,6 +240,34 @@ export interface PinnedRequestOptions {
   /** Expected SHA-256 fingerprint ("AA:BB:..."); required for self-signed HTTPS agents. */
   certFingerprint?: string;
   timeoutMs?: number;
+  /** Optional keep-alive pool to reuse verified TLS connections across polls. */
+  pool?: PinnedAgentPool;
+}
+
+function readJsonResponse<T>(req: http.ClientRequest, timeoutMs: number, body?: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    req.on("response", (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        const code = res.statusCode ?? 0;
+        if (code < 200 || code >= 300) {
+          reject(new Error(`agent HTTP ${code}: ${text.slice(0, 200)}`));
+          return;
+        }
+        try {
+          resolve(JSON.parse(text) as T);
+        } catch (e) {
+          reject(new Error(`invalid JSON from agent: ${(e as Error).message}`));
+        }
+      });
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("agent request timed out")));
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
 }
 
 /**
@@ -153,14 +288,36 @@ export async function pinnedHttpsJson<T = unknown>(
   }
   const expectedFp = opts.certFingerprint.trim().toUpperCase();
   const timeoutMs = opts.timeoutMs ?? 6000;
+  const host = stripIpv6Brackets(u.hostname);
   const port = u.port ? Number(u.port) : 443;
 
-  // Step 1: Establish TLS and verify the pinned SHA-256 fingerprint before sending any HTTP data.
+  // Pooled keep-alive path: PinnedHttpsAgent.createConnection verifies the peer fingerprint
+  // on `secureConnect` before handing the socket back to Node's HTTP pool.
+  if (opts.pool) {
+    const agent = opts.pool.get(u.origin, expectedFp, timeoutMs);
+    const req = https.request({
+      hostname: host,
+      port,
+      path: `${u.pathname}${u.search}`,
+      method: opts.method ?? "GET",
+      agent,
+      ...(isIP(host) ? {} : { servername: host }),
+      headers: {
+        Host: u.host,
+        "User-Agent": "MinerDeck/0.1",
+        ...(opts.body ? { "Content-Length": String(Buffer.byteLength(opts.body)) } : {}),
+        ...opts.headers,
+      },
+    });
+    return readJsonResponse<T>(req, timeoutMs, opts.body);
+  }
+
+  // One-shot path: establish TLS and verify pinned SHA-256 fingerprint before sending HTTP.
   const sock = await new Promise<tls.TLSSocket>((resolve, reject) => {
     const s = tls.connect({
-      host: u.hostname,
+      host,
       port,
-      ...(isIP(u.hostname) ? {} : { servername: u.hostname }),
+      ...(isIP(host) ? {} : { servername: host }),
       rejectUnauthorized: false,
     });
     const timer = setTimeout(() => {
@@ -176,55 +333,32 @@ export async function pinnedHttpsJson<T = unknown>(
       const actual = (s.getPeerCertificate(false).fingerprint256 ?? "").toUpperCase();
       if (!actual || !safeEqual(actual, expectedFp)) {
         s.destroy();
-        reject(new Error(`agent certificate fingerprint mismatch (got ${actual || "none"})`));
+        reject(
+          new Error(
+            `agent certificate fingerprint mismatch (got ${actual || "none"}) — re-pair this agent if its cert changed`,
+          ),
+        );
         return;
       }
       resolve(s);
     });
   });
 
-  // Step 2: Send the HTTP request over the already-established, fingerprint-verified TLS socket.
-  // Using a dedicated http.Agent ensures Node writes strictly onto `sock` without opening a new TCP socket.
   const pinnedAgent = new http.Agent({ keepAlive: false });
   pinnedAgent.createConnection = () => sock;
-  return new Promise<T>((resolve, reject) => {
-    const req = http.request(
-      {
-        hostname: u.hostname,
-        port,
-        path: `${u.pathname}${u.search}`,
-        method: opts.method ?? "GET",
-        agent: pinnedAgent,
-        headers: {
-          Host: u.host,
-          Connection: "close",
-          "User-Agent": "MinerDeck/0.1",
-          ...(opts.body ? { "Content-Length": String(Buffer.byteLength(opts.body)) } : {}),
-          ...opts.headers,
-        },
-        timeout: timeoutMs,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          const code = res.statusCode ?? 0;
-          if (code < 200 || code >= 300) {
-            reject(new Error(`agent HTTP ${code}: ${text.slice(0, 200)}`));
-            return;
-          }
-          try {
-            resolve(JSON.parse(text) as T);
-          } catch (e) {
-            reject(new Error(`invalid JSON from agent: ${(e as Error).message}`));
-          }
-        });
-      },
-    );
-    req.on("timeout", () => req.destroy(new Error("agent request timed out")));
-    req.on("error", reject);
-    if (opts.body) req.write(opts.body);
-    req.end();
+  const req = http.request({
+    hostname: host,
+    port,
+    path: `${u.pathname}${u.search}`,
+    method: opts.method ?? "GET",
+    agent: pinnedAgent,
+    headers: {
+      Host: u.host,
+      Connection: "close",
+      "User-Agent": "MinerDeck/0.1",
+      ...(opts.body ? { "Content-Length": String(Buffer.byteLength(opts.body)) } : {}),
+      ...opts.headers,
+    },
   });
+  return readJsonResponse<T>(req, timeoutMs, opts.body);
 }

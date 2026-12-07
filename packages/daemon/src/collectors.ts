@@ -37,6 +37,9 @@ export class Collectors {
   private localRun: Promise<void> | null = null;
   private poolRun: Promise<void> | null = null;
   private priceRun: Promise<void> | null = null;
+  private poolGen = 0;
+  private priceGen = 0;
+  private lastRestPriceAt = 0;
 
   constructor(private d: CollectorDeps) {}
 
@@ -64,12 +67,45 @@ export class Collectors {
     }
     this.stream?.close();
     this.stream = null;
+    for (const s of this.d.sensors) s.stop?.();
+  }
+
+  /** Swap pool/price adapters live after a Settings change without restarting the daemon. */
+  reloadAdapters(next: { pool?: PoolAdapter; price?: PriceAdapter }): void {
+    if (next.pool) {
+      this.d.pool = next.pool;
+      this.poolGen++;
+      this.poolRun = null;
+    }
+    if (next.price) {
+      this.d.price = next.price;
+      this.priceGen++;
+      this.priceRun = null;
+      this.lastRestPriceAt = 0;
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.stream?.close();
+      this.stream = null;
+      this.streamAliveAt = 0;
+      this.backoffMs = 2000;
+      this.d.state.price.live = false;
+      this.d.state.price.error = null;
+      if (!this.stopped) {
+        this.openStream();
+        void this.tickPriceFallback();
+      }
+    }
+    if (next.pool && !this.stopped) void this.tickPool();
   }
 
   /** Which profile's miner to read: the active one, else try each configured profile. */
   tickLocal(): Promise<void> {
-    this.localRun ??= this.readLocal().finally(() => (this.localRun = null));
-    return this.localRun;
+    const run = (this.localRun ??= this.readLocal().finally(() => {
+      if (this.localRun === run) this.localRun = null;
+    }));
+    return run;
   }
 
   private async readLocal(): Promise<void> {
@@ -96,7 +132,10 @@ export class Collectors {
         break;
       }
     }
-    const sensorReadings = (await Promise.all(this.d.sensors.map((s) => s.read().catch(() => [])))).flat();
+    const rawReadings = (await Promise.all(this.d.sensors.map((s) => s.read().catch(() => [])))).flat();
+    // Ensure unique sequential indices across multi-vendor sensors (e.g., NVIDIA + AMD).
+    const sensorReadings =
+      this.d.sensors.length > 1 ? rawReadings.map((g, idx) => ({ ...g, index: idx })) : rawReadings;
     state.local.miner = found?.stats ?? null;
     state.local.devFee = found?.devFee ?? 0;
     if (found) state.local.activeProfile = found.key;
@@ -107,11 +146,14 @@ export class Collectors {
   }
 
   tickPool(): Promise<void> {
-    this.poolRun ??= this.readPool().finally(() => (this.poolRun = null));
-    return this.poolRun;
+    const run = (this.poolRun ??= this.readPool().finally(() => {
+      if (this.poolRun === run) this.poolRun = null;
+    }));
+    return run;
   }
 
   private async readPool(): Promise<void> {
+    const gen = this.poolGen;
     const { state, pool, http } = this.d;
     const { coin, wallet } = state.config;
     try {
@@ -120,8 +162,10 @@ export class Collectors {
         pool.account(coin, wallet, http),
         pool.workers(coin, wallet, http),
       ]);
+      if (gen !== this.poolGen) return; // adapter swapped while in flight
       Object.assign(state.pool, { network, account, workers, error: null, updatedAt: this.now });
     } catch (e) {
+      if (gen !== this.poolGen) return;
       state.pool.error = `${pool.displayName} unavailable: ${(e as Error).message}`;
     }
     state.changed();
@@ -170,15 +214,20 @@ export class Collectors {
     );
   }
 
-  /** REST spot price when the stream hasn't spoken for 30 s (or there is no stream). */
+  /** REST spot price when the stream hasn't spoken for 30 s (or 60 s cadence for REST-only adapters). */
   tickPriceFallback(): Promise<void> {
-    this.priceRun ??= this.readPriceFallback().finally(() => (this.priceRun = null));
-    return this.priceRun;
+    const run = (this.priceRun ??= this.readPriceFallback().finally(() => {
+      if (this.priceRun === run) this.priceRun = null;
+    }));
+    return run;
   }
 
   private async readPriceFallback(): Promise<void> {
     const { state, price, http } = this.d;
     if (this.stream && this.now - this.streamAliveAt < 30_000 && state.price.quote) return;
+    // REST-only adapters (like CoinGecko) are polled at most every 60s to respect public rate limits.
+    if (!price.stream && this.lastRestPriceAt > 0 && this.now - this.lastRestPriceAt < 60_000) return;
+    const gen = this.priceGen;
     const sym = this.symbol();
     if (!sym) {
       state.price.error ??= `${price.displayName} doesn't list ${state.config.coin}; set price.symbols in the config`;
@@ -186,10 +235,14 @@ export class Collectors {
       return;
     }
     try {
-      state.price.quote = await price.spot(sym, http);
+      const q = await price.spot(sym, http);
+      if (gen !== this.priceGen) return; // adapter swapped while in flight
+      state.price.quote = q;
       state.price.live = false;
       state.price.error = null;
+      this.lastRestPriceAt = this.now;
     } catch (e) {
+      if (gen !== this.priceGen) return;
       state.price.error = `${price.displayName}: ${(e as Error).message}`;
     }
     state.changed();

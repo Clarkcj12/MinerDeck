@@ -20,6 +20,19 @@ const BASES: Record<string, Record<CoinId, string>> = {
     "ethereum-classic": "ETC",
     zcash: "ZEC",
   },
+  coingecko: {
+    bitcoin: "bitcoin",
+    litecoin: "litecoin",
+    "ethereum-classic": "ethereum-classic",
+    zcash: "zcash",
+    ravencoin: "ravencoin",
+    ergo: "ergo",
+    kaspa: "kaspa",
+    alephium: "alephium",
+    conflux: "conflux-token",
+    nexa: "nexacoin",
+    monero: "monero",
+  },
 };
 
 /**
@@ -44,6 +57,7 @@ export function exchangeSymbol(
       `${exchange} ticker "${base}" is ${collision}, not ${coin}. Check the symbol override for ${coin}.`,
     );
   }
+  if (exchange === "coingecko") return `${base}:${quote.toLowerCase()}`;
   return `${base}-${quote}`.toUpperCase();
 }
 

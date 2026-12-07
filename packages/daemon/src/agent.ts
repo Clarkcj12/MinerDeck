@@ -1,7 +1,7 @@
 /**
  * Remote rig agent transport:
  *   - AgentServer: HTTPS server on a remote rig (self-signed cert + X-Agent-Key + CIDR allowlist)
- *   - AgentPoller: dashboard-side poller & remote control forwarder with SHA-256 cert pinning
+ *   - AgentPoller: dashboard-side poller & remote control forwarder with pooled SHA-256 cert pinning
  */
 import https from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -12,7 +12,7 @@ import type { Autotune } from "./autotune.js";
 import type { ProcessManager } from "./process.js";
 import type { AgentReport, State } from "./state.js";
 import type { Secrets } from "./store.js";
-import { pinnedHttpsJson, type AgentCert } from "./tls.js";
+import { PinnedAgentPool, pinnedHttpsJson, type AgentCert } from "./tls.js";
 
 const DEFAULT_AGENT_CIDRS = [
   "10.0.0.0/8",
@@ -28,7 +28,8 @@ export type AgentControlBody =
   | { action: "resume" }
   | { action: "start"; profile: string }
   | { action: "pause"; minutes?: number }
-  | { action: "tune"; profile?: string };
+  | { action: "tune"; profile?: string }
+  | { action: "tune-cancel" };
 
 export interface AgentServerDeps {
   state: State;
@@ -82,6 +83,9 @@ export class AgentServer {
     this.server = https.createServer({ cert: d.cert.certPem, key: d.cert.keyPem }, (req, res) => {
       void this.handle(req, res);
     });
+    // Outlive the dashboard's 5s poll cadence to avoid keep-alive ECONNRESET races.
+    this.server.keepAliveTimeout = 30_000;
+    this.server.headersTimeout = 35_000;
   }
 
   listen(port: number, host = "0.0.0.0"): Promise<number> {
@@ -133,6 +137,8 @@ export class AgentServer {
         pausedUntil: state.pausedUntil,
         autoStopped: state.autoStopped,
         autoStopReason: state.autoStopReason,
+        tune: this.d.autotune?.progress ?? null,
+        alerts: state.alerts,
         userStopped: state.userStopped,
       };
       sendJson(res, 200, payload);
@@ -176,6 +182,12 @@ export class AgentServer {
           return;
         }
         result = this.d.autotune.start(prof);
+      } else if (action === "tune-cancel") {
+        if (!this.d.autotune) {
+          sendJson(res, 400, { error: "autotune unavailable" });
+          return;
+        }
+        result = this.d.autotune.cancel();
       } else {
         sendJson(res, 400, { error: "unknown control action" });
         return;
@@ -196,6 +208,9 @@ export interface AgentPollerDeps {
 
 export class AgentPoller {
   private timer: NodeJS.Timeout | null = null;
+  private pool = new PinnedAgentPool();
+  /** Latest queued poll per agent. Polls of one agent never overlap, so results can't arrive out of order. */
+  private inFlight = new Map<string, Promise<void>>();
 
   constructor(private d: AgentPollerDeps) {}
 
@@ -209,10 +224,8 @@ export class AgentPoller {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this.pool.destroy();
   }
-
-  /** Latest queued poll per agent. Polls of one agent never overlap, so results can't arrive out of order. */
-  private inFlight = new Map<string, Promise<void>>();
 
   /**
    * Poll every configured agent. A scheduled poll joins one already running. `fresh` (after pairing
@@ -220,6 +233,16 @@ export class AgentPoller {
    * then, so it never reuses a request made with the old address or key.
    */
   async pollAll(opts: { fresh?: boolean } = {}): Promise<void> {
+    const activePoolKeys = new Set<string>();
+    for (const ag of this.d.state.config.agents) {
+      if (!ag.certFingerprint) continue;
+      try {
+        activePoolKeys.add(`${new URL(ag.url).origin}|${ag.certFingerprint.trim().toUpperCase()}`);
+      } catch {
+        /* invalid URL */
+      }
+    }
+    this.pool.prune(activePoolKeys);
     await Promise.all(this.d.state.config.agents.map((ag) => this.queue(ag.name, opts.fresh ?? false)));
   }
 
@@ -248,6 +271,7 @@ export class AgentPoller {
         headers: { "X-Agent-Key": key },
         certFingerprint: ag.certFingerprint,
         timeoutMs: 4_000,
+        pool: this.pool,
       });
       this.d.state.agents.set(ag.name, { ...report, name: ag.name, seenAt: Date.now() });
       this.d.state.changed();
@@ -270,6 +294,7 @@ export class AgentPoller {
         body: JSON.stringify(body),
         certFingerprint: ag.certFingerprint,
         timeoutMs: 8_000,
+        pool: this.pool,
       });
       return res.result;
     } catch (e) {

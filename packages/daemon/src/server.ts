@@ -7,11 +7,14 @@
  *     session cookie, plus per-session CSRF token and Origin/Host checks.
  */
 import { ConfigError, coinsPerDay, monthProjectionKwh, parseConfig, type Config } from "@minerdeck/core";
-import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { readFile, stat, unlink } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import type { AgentControlBody, AgentPoller } from "./agent.js";
 import {
   RateLimiter,
@@ -25,7 +28,7 @@ import {
   type ClientKind,
 } from "./auth.js";
 import type { Autotune } from "./autotune.js";
-import type { Ledger, PayoutRow, PeriodTotal, PoolAudit } from "./ledger.js";
+import type { CsvFormat, Ledger, PayoutRow, PeriodTotal, PoolAudit } from "./ledger.js";
 import { renderMetrics } from "./metrics.js";
 import type { PairingManager } from "./pairing.js";
 import type { ProcessManager } from "./process.js";
@@ -45,6 +48,17 @@ const MIME: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
+const COMPRESSIBLE_EXT = new Set([".html", ".js", ".css", ".json", ".svg"]);
+
+interface StaticCacheEntry {
+  mtimeMs: number;
+  raw: Buffer;
+  gzip?: Buffer;
+  etag: string;
+  contentType: string;
+  immutable: boolean;
+}
+
 interface LedgerCache {
   at: number;
   totals: Record<"today" | "month" | "year" | "all", PeriodTotal>;
@@ -62,7 +76,10 @@ export interface DashboardServerDeps {
   pairing?: PairingManager;
   getSecrets: () => Secrets;
   saveConfig?: (cfg: Config) => Promise<void>;
+  validateConfig?: (cfg: Config) => string[];
+  onConfigChanged?: (cfg: Config) => Promise<void> | void;
   updateAgentKeys?: (keys: Record<string, string>) => Promise<void>;
+  sendTestNotification?: () => Promise<string>;
   webDistDir?: string;
 }
 
@@ -110,6 +127,7 @@ export class DashboardServer {
   private sessions = new SessionStore();
   private loginLimiter = new RateLimiter(10, 5 * 60_000);
   private sseClients = new Set<ServerResponse>();
+  private staticCache = new Map<string, StaticCacheEntry>();
   private ledgerCache: LedgerCache | null = null;
   private boundPort = 0;
   private pushTimer: NodeJS.Timeout | null = null;
@@ -147,6 +165,7 @@ export class DashboardServer {
         this.boundPort = (this.server.address() as AddressInfo).port;
         this.keepaliveTimer = setInterval(() => {
           this.sessions.prune();
+          this.loginLimiter.prune();
           for (const res of this.sseClients) {
             try {
               res.write(": ping\n\n");
@@ -203,24 +222,27 @@ export class DashboardServer {
     return this.ledgerCache;
   }
 
-  buildPayload(now = new Date()) {
-    const snap = this.d.state.snapshot(now);
+  buildPayload(now = new Date(), opts?: { includeHistory?: boolean }) {
+    const snap = this.d.state.snapshot(now, opts);
     const led = this.getLedgerSummary(now);
     const currentWatts = snap.machines.reduce((s, m) => s + (m.watts ?? 0), 0);
-    const rate = snap.pricePerKwh;
+    const baseRate = this.d.state.config.electricity.pricePerKwh;
     const projKwh = monthProjectionKwh(led.mtdKwh, currentWatts, now);
+    const mtdCost = led.totals.month.powerCost ?? led.mtdKwh * baseRate;
+    const remKwh = Math.max(0, projKwh - led.mtdKwh);
     return {
       ...snap,
       tune: this.d.autotune?.progress ?? null,
+      tuneHistory: this.d.autotune?.history ?? [],
       ledger: led.totals,
       payouts: led.payouts,
       audit: led.audit,
       bill: {
         kwhPerDay: (currentWatts * 24) / 1000,
         mtdKwh: led.mtdKwh,
-        mtdCost: led.mtdKwh * rate,
+        mtdCost,
         projKwh,
-        projCost: projKwh * rate,
+        projCost: mtdCost + remKwh * baseRate,
       },
     };
   }
@@ -230,7 +252,8 @@ export class DashboardServer {
     this.pushTimer = setTimeout(() => {
       this.pushTimer = null;
       if (!this.sseClients.size) return;
-      const frame = `data: ${JSON.stringify(this.buildPayload())}\n\n`;
+      // Subsequent SSE frames omit the 1,800-point history array and send only the latest point.
+      const frame = `data: ${JSON.stringify(this.buildPayload(new Date(), { includeHistory: false }))}\n\n`;
       for (const res of this.sseClients) {
         try {
           res.write(frame);
@@ -335,7 +358,7 @@ export class DashboardServer {
       return;
     }
 
-    await this.serveStatic(res, pathname);
+    await this.serveStatic(req, res, pathname);
   }
 
   private async handleApi(
@@ -368,7 +391,8 @@ export class DashboardServer {
         "Cache-Control": "no-cache, no-transform",
         Connection: "keep-alive",
       });
-      res.write(`data: ${JSON.stringify(this.buildPayload())}\n\n`);
+      // Initial connect sends full snapshot including full 1-hour history.
+      res.write(`data: ${JSON.stringify(this.buildPayload(new Date(), { includeHistory: true }))}\n\n`);
       this.sseClients.add(res);
       req.on("close", () => this.sseClients.delete(res));
       return;
@@ -428,6 +452,11 @@ export class DashboardServer {
         sendJson(res, 400, { error: "Invalid configuration", issues });
         return;
       }
+      const adapterIssues = this.d.validateConfig?.(next) ?? [];
+      if (adapterIssues.length) {
+        sendJson(res, 400, { error: "Invalid configuration", issues: adapterIssues });
+        return;
+      }
 
       if (this.d.saveConfig) {
         await this.d.saveConfig(next);
@@ -445,6 +474,7 @@ export class DashboardServer {
         if (Object.keys(clean).length) await this.d.updateAgentKeys(clean);
       }
       this.d.state.config = next;
+      await this.d.onConfigChanged?.(next);
       this.invalidateLedgerCache();
       this.d.state.log("settings updated");
       this.d.ledger.audit(kind, "config", "updated settings", "ok");
@@ -457,18 +487,67 @@ export class DashboardServer {
       return;
     }
 
+    if (req.method === "POST" && pathname === "/api/alerts/test") {
+      if (!this.d.sendTestNotification) {
+        sendJson(res, 400, { error: "no notifiers configured" });
+        return;
+      }
+      try {
+        const result = await this.d.sendTestNotification();
+        this.d.ledger.audit(kind, "alerts:test", "", result);
+        sendJson(res, 200, { ok: true, result });
+      } catch (e) {
+        sendJson(res, 500, { error: (e as Error).message });
+      }
+      return;
+    }
+
     if (req.method === "GET" && pathname === "/api/export/payouts.csv") {
       const yearParam = url.searchParams.get("year");
       const year = yearParam && /^\d{4}$/.test(yearParam) ? Number(yearParam) : undefined;
-      const csv = this.d.ledger.payoutsCsv(this.d.state.config.currency, year);
+      const fmtParam = url.searchParams.get("format");
+      const format: CsvFormat = fmtParam === "koinly" || fmtParam === "cointracker" ? fmtParam : "default";
+      const csv = this.d.ledger.payoutsCsv(this.d.state.config.currency, year, format);
       const body = Buffer.from(csv, "utf8");
       const coin = this.d.state.config.coin.replace(/[^a-z0-9_-]/gi, "");
+      const suffix = format === "default" ? "" : `_${format}`;
       res.writeHead(200, {
         "Content-Type": "text/csv; charset=utf-8",
         "Content-Length": String(body.length),
-        "Content-Disposition": `attachment; filename="${coin}_mining_income_${year ?? "all"}.csv"`,
+        "Content-Disposition": `attachment; filename="${coin}_mining_income_${year ?? "all"}${suffix}.csv"`,
       });
       res.end(body);
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/backup/ledger.db") {
+      if (kind !== "local") {
+        sendJson(res, 403, { error: "database backup is only available on localhost" });
+        return;
+      }
+      const tmp = path.join(tmpdir(), `minerdeck-backup-${randomBytes(6).toString("hex")}.db`);
+      try {
+        this.d.ledger.backupTo(tmp);
+        const st = await stat(tmp);
+        const day = new Date().toISOString().slice(0, 10);
+        res.writeHead(200, {
+          "Content-Type": "application/vnd.sqlite3",
+          "Content-Length": String(st.size),
+          "Content-Disposition": `attachment; filename="minerdeck_${day}.db"`,
+          "Cache-Control": "no-store",
+        });
+        const stream = createReadStream(tmp);
+        const cleanup = () => void unlink(tmp).catch(() => undefined);
+        stream.on("error", () => {
+          cleanup();
+          if (!res.writableEnded) res.end();
+        });
+        res.on("close", cleanup);
+        stream.pipe(res);
+      } catch (e) {
+        await unlink(tmp).catch(() => undefined);
+        sendJson(res, 500, { error: `backup failed: ${(e as Error).message}` });
+      }
       return;
     }
 
@@ -507,11 +586,60 @@ export class DashboardServer {
           return;
         }
         result = this.d.autotune.start(prof);
+      } else if (action === "tune-cancel") {
+        if (!this.d.autotune) {
+          sendJson(res, 400, { error: "autotune unavailable" });
+          return;
+        }
+        result = this.d.autotune.cancel();
       } else {
         sendJson(res, 400, { error: "unknown action" });
         return;
       }
       sendJson(res, 200, { result });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/fleet/control") {
+      let body: Record<string, unknown>;
+      try {
+        const raw = await readJsonBody(req);
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          sendJson(res, 400, { error: "expected JSON object" });
+          return;
+        }
+        body = raw as Record<string, unknown>;
+      } catch (e) {
+        sendJson(res, 400, { error: (e as Error).message });
+        return;
+      }
+      const action = body.action;
+      if (action !== "stop" && action !== "resume" && action !== "pause") {
+        sendJson(res, 400, { error: "fleet action must be stop, pause, or resume" });
+        return;
+      }
+      const mins = typeof body.minutes === "number" ? body.minutes : 120;
+      const localRes = this.d.autotune?.running
+        ? "skipped (autotune running)"
+        : action === "pause"
+          ? this.d.processManager.control({ pauseMinutes: mins }, kind)
+          : this.d.processManager.control(action, kind);
+      const agentResults: Record<string, string> = {};
+      if (this.d.agents) {
+        const agBody: AgentControlBody = action === "pause" ? { action: "pause", minutes: mins } : { action };
+        await Promise.all(
+          this.d.state.config.agents.map(async (ag) => {
+            const rep = this.d.state.agents.get(ag.name);
+            if (rep?.tune?.running) {
+              agentResults[ag.name] = "skipped (autotune running)";
+              return;
+            }
+            agentResults[ag.name] = await this.d.agents!.control(ag.name, agBody);
+          }),
+        );
+      }
+      this.d.ledger.audit(kind, `fleet:${action}`, action === "pause" ? `${mins}m` : "", "ok");
+      sendJson(res, 200, { result: "ok", local: localRes, agents: agentResults });
       return;
     }
 
@@ -523,11 +651,14 @@ export class DashboardServer {
           name: null,
           expiresAt: null,
           commands: [],
+          linuxCommands: [],
           pairedUrl: null,
         });
         return;
       }
-      sendJson(res, 200, this.d.pairing.status());
+      const st = this.d.pairing.status();
+      // Never expose the single-use pairing URL/token to remote clients.
+      sendJson(res, 200, kind === "local" ? st : { ...st, commands: [], linuxCommands: [] });
       return;
     }
 
@@ -560,6 +691,10 @@ export class DashboardServer {
     }
 
     if (req.method === "POST" && pathname === "/api/pair/cancel") {
+      if (kind !== "local") {
+        sendJson(res, 403, { error: "rig pairing can only be cancelled on this machine (localhost)" });
+        return;
+      }
       await this.d.pairing?.cancel();
       sendJson(res, 200, { ok: true });
       return;
@@ -632,7 +767,7 @@ export class DashboardServer {
     res.end(req.method === "HEAD" ? undefined : body);
   }
 
-  private async serveStatic(res: ServerResponse, pathname: string): Promise<void> {
+  private async serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
     if (this.d.webDistDir) {
       const root = path.resolve(this.d.webDistDir);
       const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
@@ -642,13 +777,50 @@ export class DashboardServer {
           try {
             const st = await stat(target);
             if (!st.isFile()) continue;
-            const buf = await readFile(target);
             const ext = path.extname(target).toLowerCase();
+            let entry = this.staticCache.get(target);
+            if (!entry || entry.mtimeMs !== st.mtimeMs) {
+              const raw = await readFile(target);
+              const etag = `"${createHash("sha1").update(raw).digest("hex").slice(0, 16)}"`;
+              const relFromRoot = path.relative(root, target).replace(/\\/g, "/");
+              const immutable = relFromRoot.startsWith("assets/");
+              const gzip = COMPRESSIBLE_EXT.has(ext) && raw.length >= 1024 ? gzipSync(raw) : undefined;
+              entry = {
+                mtimeMs: st.mtimeMs,
+                raw,
+                ...(gzip ? { gzip } : {}),
+                etag,
+                contentType: MIME[ext] ?? "application/octet-stream",
+                immutable,
+              };
+              this.staticCache.set(target, entry);
+            }
+            const cacheControl = entry.immutable ? "public, max-age=31536000, immutable" : "no-cache";
+            const varyHdr = entry.gzip ? { Vary: "Accept-Encoding" } : {};
+            const inm = String(req.headers["if-none-match"] ?? "");
+            const etagMatches =
+              inm === "*" ||
+              inm
+                .split(",")
+                .map((s) => s.trim().replace(/^W\//i, ""))
+                .includes(entry.etag);
+            if (etagMatches) {
+              res.writeHead(304, { ETag: entry.etag, "Cache-Control": cacheControl, ...varyHdr });
+              res.end();
+              return;
+            }
+            const ae = String(req.headers["accept-encoding"] ?? "");
+            const useGzip = Boolean(entry.gzip && ae.includes("gzip"));
+            const body = useGzip ? entry.gzip! : entry.raw;
             res.writeHead(200, {
-              "Content-Type": MIME[ext] ?? "application/octet-stream",
-              "Content-Length": String(buf.length),
+              "Content-Type": entry.contentType,
+              "Content-Length": String(body.length),
+              ETag: entry.etag,
+              "Cache-Control": cacheControl,
+              ...varyHdr,
+              ...(useGzip ? { "Content-Encoding": "gzip" } : {}),
             });
-            res.end(buf);
+            res.end(body);
             return;
           } catch {
             /* try fallback */

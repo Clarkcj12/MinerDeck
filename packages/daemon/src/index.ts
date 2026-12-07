@@ -7,6 +7,7 @@ export * from "./process.js";
 export * from "./watchdog.js";
 export * from "./alerts.js";
 export * from "./autotune.js";
+export * from "./service.js";
 export * from "./auth.js";
 export * from "./tls.js";
 export * from "./agent.js";

@@ -4,8 +4,9 @@
  */
 import { EventEmitter } from "node:events";
 import {
-  heatCredit,
+  effectiveTariff,
   estimatePayout,
+  heatCredit,
   machineEconomics,
   type AccountStats,
   type Config,
@@ -15,6 +16,13 @@ import {
   type Quote,
   type WorkerStats,
 } from "@minerdeck/core";
+import type { TuneProgress } from "./autotune.js";
+
+export interface HistoryPoint {
+  t: number;
+  hashrate: number;
+  watts: number | null;
+}
 
 export const AGENT_FRESH_MS = 30_000;
 
@@ -34,6 +42,8 @@ export interface AgentReport {
   pausedUntil?: number | null;
   autoStopped?: boolean;
   autoStopReason?: string | null;
+  tune?: TuneProgress | null;
+  alerts?: string[];
   /** The user pressed Stop on that rig (optional: older agents don't report it). */
   userStopped?: boolean;
   seenAt: number;
@@ -76,7 +86,9 @@ export class State extends EventEmitter {
   };
   price = { quote: null as Quote | null, live: false, error: null as string | null };
   agents = new Map<string, AgentReport>();
-  history: Array<{ t: number; hashrate: number; watts: number | null }> = [];
+  private historyBuf: HistoryPoint[] = [];
+  private historyHead = 0;
+  lastHistoryPoint: HistoryPoint | null = null;
   events: EventEntry[] = [];
   alerts: string[] = [];
   busy: string | null = null;
@@ -90,6 +102,21 @@ export class State extends EventEmitter {
   constructor(public config: Config) {
     super();
     this.setMaxListeners(100);
+  }
+
+  /** Active last-hour history points (O(1) amortized eviction). */
+  get history(): HistoryPoint[] {
+    if (this.historyHead > 0) {
+      this.historyBuf = this.historyBuf.slice(this.historyHead);
+      this.historyHead = 0;
+    }
+    return this.historyBuf;
+  }
+
+  set history(pts: HistoryPoint[]) {
+    this.historyBuf = pts;
+    this.historyHead = 0;
+    this.lastHistoryPoint = pts.at(-1) ?? null;
   }
 
   changed(): void {
@@ -106,17 +133,25 @@ export class State extends EventEmitter {
   pushHistory(now = Date.now()): void {
     const m = this.local.miner;
     if (!m) return;
-    this.history.push({ t: now, hashrate: m.hashrate, watts: totalWatts(this.local.gpus) });
+    const pt: HistoryPoint = { t: now, hashrate: m.hashrate, watts: totalWatts(this.local.gpus) };
+    this.historyBuf.push(pt);
+    this.lastHistoryPoint = pt;
     const cutoff = now - 3_600_000;
-    while (this.history.length && this.history[0]!.t < cutoff) this.history.shift();
+    while (this.historyHead < this.historyBuf.length && this.historyBuf[this.historyHead]!.t < cutoff) {
+      this.historyHead++;
+    }
+    if (this.historyHead > 256 && this.historyHead * 2 >= this.historyBuf.length) {
+      this.historyBuf = this.historyBuf.slice(this.historyHead);
+      this.historyHead = 0;
+    }
   }
 
   /** Everything a dashboard needs, with money computed from live data. */
-  snapshot(now = new Date()) {
+  snapshot(now = new Date(), opts?: { includeHistory?: boolean }) {
     const c = this.config;
     const net = this.pool.network;
     const price = this.price.quote?.price ?? 0;
-    const rate = c.electricity.pricePerKwh;
+    const rate = effectiveTariff(c.electricity, now);
     const econ = (hashrate: number, watts: number | null, devFee: number) =>
       net
         ? machineEconomics({ hashrate, watts, devFee }, net, price, rate)
@@ -174,6 +209,7 @@ export class State extends EventEmitter {
     const power = sum(machines.map((m) => m.powerCostPerDay ?? 0));
     const heat = heatCredit(power, c.electricity.heating, now);
     const acct = this.pool.account;
+    const includeHistory = opts?.includeHistory ?? true;
     return {
       at: now.getTime(),
       coin: c.coin,
@@ -221,8 +257,10 @@ export class State extends EventEmitter {
         pausedUntil: a.pausedUntil ?? null,
         autoStopped: a.autoStopped ?? false,
         autoStopReason: a.autoStopReason ?? null,
+        tune: a.tune ?? null,
+        alerts: a.alerts ?? [],
       })),
-      history: this.history,
+      ...(includeHistory ? { history: this.history } : { historyPoint: this.lastHistoryPoint }),
       alerts: this.alerts,
       events: this.events.slice(0, 30),
       busy: this.busy,

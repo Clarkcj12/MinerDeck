@@ -3,12 +3,22 @@ import type { GpuReading, GpuSensor } from "@minerdeck/core";
 
 export type Exec = (cmd: string, args: string[]) => Promise<string>;
 
-const QUERY = "index,power.draw,temperature.gpu,clocks.sm,clocks.mem,utilization.gpu,name";
+export const NVIDIA_SMI_QUERY =
+  "index,power.draw,temperature.gpu,clocks.sm,clocks.mem,utilization.gpu,fan.speed,name";
+
+export const NVIDIA_SMI_ARGS = [`--query-gpu=${NVIDIA_SMI_QUERY}`, "--format=csv,noheader,nounits"];
 
 const val = (s: string | undefined): number | null => {
   const n = Number(s?.trim());
   return s === undefined || s.trim() === "" || s.includes("N/A") || !Number.isFinite(n) ? null : n;
 };
+
+function looksLikeMetric(s: string | undefined): boolean {
+  if (s === undefined) return false;
+  const t = s.trim();
+  if (t === "" || t.includes("N/A") || /not supported/i.test(t)) return true;
+  return Number.isFinite(Number(t));
+}
 
 export function parseNvidiaSmi(csv: string): GpuReading[] {
   return csv
@@ -16,8 +26,9 @@ export function parseNvidiaSmi(csv: string): GpuReading[] {
     .filter((l) => l.trim())
     .map((line) => {
       const f = line.split(",");
-      // The name is last and may itself contain commas.
-      const name = f.slice(6).join(",").trim();
+      // Support both 8-column (with fan.speed) and legacy 7-column CSV outputs.
+      const hasFan = f.length >= 8 && looksLikeMetric(f[6]);
+      const name = (hasFan ? f.slice(7) : f.slice(6)).join(",").trim();
       return {
         index: Number(f[0]),
         name,
@@ -26,6 +37,7 @@ export function parseNvidiaSmi(csv: string): GpuReading[] {
         coreMHz: val(f[3]),
         memMHz: val(f[4]),
         utilPct: val(f[5]),
+        ...(hasFan ? { fanPct: val(f[6]) } : {}),
         vendor: "nvidia" as const,
       };
     })
@@ -37,9 +49,7 @@ export function createNvidiaSmi(exec: Exec): GpuSensor {
     id: "nvidia-smi",
     async read() {
       try {
-        return parseNvidiaSmi(
-          await exec("nvidia-smi", [`--query-gpu=${QUERY}`, "--format=csv,noheader,nounits"]),
-        );
+        return parseNvidiaSmi(await exec("nvidia-smi", NVIDIA_SMI_ARGS));
       } catch {
         return []; // no NVIDIA driver on this machine
       }

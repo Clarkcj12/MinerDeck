@@ -2,9 +2,10 @@
  * The only place the daemon touches the network, files and child processes for adapters.
  * Adapters get these functions injected, so tests can replace them.
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { open, stat } from "node:fs/promises";
-import type { HttpGet } from "@minerdeck/core";
+import { NVIDIA_SMI_ARGS, parseNvidiaSmi } from "@minerdeck/adapters";
+import type { GpuReading, GpuSensor, HttpGet } from "@minerdeck/core";
 
 export const USER_AGENT = "MinerDeck/0.1";
 
@@ -56,4 +57,98 @@ export function exec(cmd: string, args: string[], timeoutMs = 15_000): Promise<s
       (err, stdout) => (err ? reject(err) : resolve(stdout)),
     );
   });
+}
+
+/**
+ * Persistent streaming `nvidia-smi -l <sec>` sensor: avoids spawning a new OS process every 2s.
+ * Falls back cleanly to empty readings if nvidia-smi is not installed (ENOENT).
+ */
+export function createNvidiaSmiStreamSensor(intervalSec = 2): GpuSensor {
+  let child: ChildProcess | null = null;
+  let stopped = false;
+  let unavailable = false;
+  let restartTimer: NodeJS.Timeout | null = null;
+  let backoffMs = 5_000;
+  let lastReadingAt = 0;
+  let buf = "";
+  const latest = new Map<number, GpuReading>();
+
+  const startChild = () => {
+    if (stopped || unavailable || child) return;
+    buf = "";
+    latest.clear();
+    try {
+      const proc = spawn("nvidia-smi", [...NVIDIA_SMI_ARGS, "-l", String(intervalSec)], {
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      child = proc;
+      proc.stdout?.setEncoding("utf8");
+      proc.stdout?.on("data", (chunk: string) => {
+        buf += chunk;
+        let nl = buf.indexOf("\n");
+        while (nl !== -1) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          for (const g of parseNvidiaSmi(line)) {
+            latest.set(g.index, g);
+            lastReadingAt = Date.now();
+            backoffMs = 5_000;
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+      proc.on("error", (err: NodeJS.ErrnoException) => {
+        child = null;
+        if (err.code === "ENOENT") {
+          unavailable = true;
+          return;
+        }
+        scheduleRestart();
+      });
+      proc.on("exit", () => {
+        if (child === proc) child = null;
+        if (!stopped && !unavailable) scheduleRestart();
+      });
+    } catch {
+      unavailable = true;
+    }
+  };
+
+  const scheduleRestart = () => {
+    if (stopped || unavailable || restartTimer) return;
+    const wait = backoffMs;
+    backoffMs = Math.min(backoffMs * 2, 60_000);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      startChild();
+    }, wait);
+  };
+
+  return {
+    id: "nvidia-smi-stream",
+    async read(): Promise<GpuReading[]> {
+      if (stopped || unavailable) return [];
+      if (!child) startChild();
+      // Stale reading guard: if stream hasn't produced output in 15s, return empty.
+      if (!lastReadingAt || Date.now() - lastReadingAt > 15_000) return [];
+      return [...latest.values()].sort((a, b) => a.index - b.index);
+    },
+    stop(): void {
+      stopped = true;
+      if (restartTimer) {
+        clearTimeout(restartTimer);
+        restartTimer = null;
+      }
+      if (child) {
+        try {
+          child.kill();
+        } catch {
+          /* ignore */
+        }
+        child = null;
+      }
+      latest.clear();
+    },
+  };
 }

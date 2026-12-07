@@ -5,13 +5,20 @@ import { describe, expect, it, vi } from "vitest";
 import type { HttpGet, Quote } from "@minerdeck/core";
 import {
   bzminer,
+  createAmdSmi,
+  createCoinGecko,
   createCoinbase,
   createNtfy,
   createNvidiaSmi,
+  createTelegram,
+  createWebhook,
   krig,
   kryptex,
+  lolminer,
   parseBzminerLog,
   parseHashrate,
+  rigel,
+  twominers,
   type WsLike,
 } from "../src/index.js";
 
@@ -310,6 +317,179 @@ describe("ntfy", () => {
   it("rejects short, guessable topics", () => {
     expect(() => createNtfy({ server: "https://ntfy.sh", topic: "mining", post: async () => {} })).toThrow(
       /random/,
+    );
+  });
+});
+
+describe("new adapters (lolminer, rigel, twominers, coingecko, amd-smi, webhook, telegram)", () => {
+  it("parses nvidia-smi 8-column CSV with fan speed", async () => {
+    const g = await createNvidiaSmi(
+      async () => "0, 145.5, 61, 2500, 7001, 100, 54, NVIDIA GeForce RTX 5070",
+    ).read();
+    expect(g[0]).toMatchObject({
+      index: 0,
+      watts: 145.5,
+      tempC: 61,
+      fanPct: 54,
+      name: "NVIDIA GeForce RTX 5070",
+    });
+  });
+
+  it("parses rocm-smi JSON output for AMD GPUs", async () => {
+    const sample = JSON.stringify({
+      card0: {
+        "Card series": "Radeon RX 7900 XTX",
+        "Average Graphics Package Power (W)": "240.5",
+        "Temperature (Sensor edge) (C)": "64.0",
+        "Temperature (Sensor memory) (C)": "78.0",
+        "Fan speed (%)": "55",
+        "GPU use (%)": "99",
+      },
+    });
+    const g = await createAmdSmi(async () => sample).read();
+    expect(g[0]).toMatchObject({
+      index: 0,
+      name: "Radeon RX 7900 XTX",
+      watts: 240.5,
+      tempC: 64,
+      memTempC: 78,
+      fanPct: 55,
+      vendor: "amd",
+    });
+  });
+
+  it("reads lolMiner stats and builds launch args", async () => {
+    const spec = lolminer.launch({
+      exePath: "/opt/lolMiner",
+      pool: { adapter: "twominers", url: "etc.2miners.com:1010" },
+      wallet: "0xabc",
+      worker: "rig1",
+      coin: "ethereum-classic",
+      apiPort: 12001,
+      clocks: { coreLockMHz: 1500, powerLimitW: 160 },
+    });
+    expect(spec.args).toEqual(expect.arrayContaining(["--algo", "ETCHASH", "--cclk", "1500", "--pl", "160"]));
+    const stats = await lolminer.read({
+      apiPort: 12001,
+      http: async () => ({
+        Software: "lolMiner 1.88",
+        Algorithms: [
+          {
+            Total_Performance: 62.5,
+            Performance_Factor: 1e6,
+            Total_Accepted: 42,
+            Total_Rejected: 1,
+            Total_Stales: 0,
+            Worker_Performance: [62.5],
+          },
+        ],
+        Workers: [{ Index: 0, Name: "RTX 3070", Power: 125, Core_Temp: 54, Mem_Temp: 68, Fan_Speed: 45 }],
+      }),
+    });
+    expect(stats).toMatchObject({ miner: "lolminer", version: "1.88", hashrate: 62.5e6, accepted: 42 });
+    expect(stats?.gpus?.[0]).toMatchObject({ tempC: 54, memTempC: 68, fanPct: 45 });
+  });
+
+  it("reads Rigel stats and builds launch args", async () => {
+    const spec = rigel.launch({
+      exePath: "/opt/rigel",
+      pool: { adapter: "twominers", url: "rvn.2miners.com:6060" },
+      wallet: "R123",
+      worker: "rig1",
+      coin: "ravencoin",
+      apiPort: 12002,
+      clocks: { coreLockMHz: 1800, memOffsetMHz: 500 },
+    });
+    expect(spec.args).toEqual(
+      expect.arrayContaining(["-a", "kawpow", "--lock-cclock", "1800", "--mclock", "500"]),
+    );
+    const stats = await rigel.read({
+      apiPort: 12002,
+      http: async () => ({
+        version: "1.18.2",
+        hashrate: { kawpow: 34.2e6 },
+        solution_stat: { kawpow: { accepted: 19, rejected: 0 } },
+        devices: [
+          {
+            id: 0,
+            name: "RTX 4070",
+            power_usage: 140,
+            temperature: { core: 59, memory: 72 },
+            fan_speed: 50,
+            clocks: { core: 1800, memory: 10500 },
+            hashrate: { kawpow: 34.2e6 },
+          },
+        ],
+      }),
+    });
+    expect(stats).toMatchObject({ miner: "rigel", version: "1.18.2", hashrate: 34.2e6, accepted: 19 });
+    expect(stats?.gpus?.[0]).toMatchObject({ watts: 140, tempC: 59, memTempC: 72, fanPct: 50 });
+  });
+
+  it("reads 2Miners network, account, workers and payouts", async () => {
+    const fakeHttp: HttpGet = async (url) => {
+      if (url.includes("/api/stats")) {
+        return { nodes: [{ difficulty: "2500000000000000", height: "20000000", avgBlockTime: "13.1" }] };
+      }
+      return {
+        stats: { balance: 500_000_000, immature: 100_000_000, paid: 2_000_000_000 },
+        config: { minPayout: 1_000_000_000 },
+        workers: { rig1: { hr: 60e6, hr2: 59e6, lastBeat: 1_700_000_000, offline: false } },
+        payments: [{ amount: 1_000_000_000, timestamp: 1_700_000_000, tx: "0xtx1", txFee: 1_000_000 }],
+      };
+    };
+    const net = await twominers.network("ethereum-classic", fakeHttp);
+    expect(net.hashrate).toBeGreaterThan(1e14);
+    const acc = await twominers.account("ethereum-classic", "0xabc", fakeHttp);
+    expect(acc.confirmed).toBeCloseTo(0.5);
+    expect(acc.payoutThreshold).toBeCloseTo(1);
+    const workers = await twominers.workers("ethereum-classic", "0xabc", fakeHttp);
+    expect(workers[0]).toMatchObject({ name: "rig1", online: true, hashrate30m: 60e6 });
+    const pays = await twominers.payouts("ethereum-classic", "0xabc", fakeHttp);
+    expect(pays[0]).toMatchObject({ id: "0xtx1", amount: 1 });
+  });
+
+  it("reads CoinGecko spot & historical closeAt prices", async () => {
+    const cg = createCoinGecko();
+    expect(cg.symbol("ravencoin", "USD")).toBe("ravencoin:usd");
+    const spot = await cg.spot("ravencoin:usd", async () => ({
+      ravencoin: { usd: 0.025, usd_24h_change: -4.2 },
+    }));
+    expect(spot.price).toBe(0.025);
+    expect(spot.change24h).toBeCloseTo(-0.042);
+    const at = new Date("2026-11-28T16:00:00Z");
+    const px = await cg.closeAt("ravencoin:usd", at, async () => ({
+      prices: [
+        [at.getTime() - 3600_000, 0.024],
+        [at.getTime(), 0.026],
+      ],
+    }));
+    expect(px).toBe(0.026);
+  });
+
+  it("formats Discord, Slack, generic webhooks, and Telegram notifications", async () => {
+    const post = vi.fn<(...args: [string, string, Record<string, string>]) => Promise<void>>(async () => {});
+    await createWebhook({ url: "https://discord.com/api/webhooks/1/a", format: "discord", post }).send({
+      title: "High Temp",
+      message: "85C",
+      priority: 5,
+    });
+    expect(JSON.parse(post.mock.calls[0]![1])).toMatchObject({ embeds: [{ title: "High Temp" }] });
+
+    await createWebhook({ url: "https://hooks.slack.com/services/1/2/3", format: "slack", post }).send({
+      title: "Payout",
+      message: "1 PRL",
+      priority: 3,
+    });
+    expect(JSON.parse(post.mock.calls[1]![1])).toMatchObject({ text: "*Payout*\n1 PRL" });
+
+    await createTelegram({ botToken: "123456:ABCdefGHIjklMNOpqrSTUvwxyz", chatId: "999", post }).send({
+      title: "Alert",
+      message: "Hello",
+      priority: 4,
+    });
+    expect(post.mock.calls[2]![0]).toBe(
+      "https://api.telegram.org/bot123456:ABCdefGHIjklMNOpqrSTUvwxyz/sendMessage",
     );
   });
 });
