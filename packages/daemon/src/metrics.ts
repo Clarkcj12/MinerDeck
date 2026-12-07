@@ -3,16 +3,14 @@
  *
  * Conventions: base units (hashes per second, watts, celsius, hertz, seconds, ratios 0–1);
  * temperatures are always °C whatever `tempUnit` says (Grafana converts for display); money is in
- * the configured currency with a `currency` label. Unknown values are omitted, never faked as 0.
- * No wallet addresses or free-text reasons are ever used as labels.
+ * the configured currency with a `currency` label. Unknown or stale values are omitted, never
+ * faked as 0. No wallet addresses or free-text reasons are ever used as labels.
  */
 import type { GpuReading, MinerStats } from "@minerdeck/core";
-import type { State } from "./state.js";
+import { isAgentFresh, type State } from "./state.js";
 import { VERSION } from "./version.js";
 
 type Labels = Record<string, string>;
-
-const AGENT_FRESH_MS = 30_000;
 
 function escapeLabel(v: string): string {
   return v
@@ -70,6 +68,13 @@ export function renderMetrics(state: State, now = new Date()): string {
   const currency = c.currency.toUpperCase();
   const t = now.getTime();
 
+  // Gate pool & price exports on the latest poll status so cached data never looks fresh after failure.
+  const poolOk = state.pool.error == null;
+  const priceOk = state.price.error == null;
+  const net = poolOk ? snap.network : null;
+  const acct = poolOk ? snap.account : null;
+  const q = priceOk ? snap.price : null;
+
   m.add(
     "minerdeck_build_info",
     "gauge",
@@ -81,6 +86,10 @@ export function renderMetrics(state: State, now = new Date()): string {
   // ---- machines: up for every known machine (so `== 0` alert rules can fire), then live values
   const local = c.machine.name;
   const machineUp = "1 if the machine is reachable and its miner is running.";
+  const coveredWorkers = new Set<string>();
+  const localWorker = c.machine.profiles[state.local.activeProfile ?? ""]?.worker ?? null;
+  if (state.local.miner && localWorker) coveredWorkers.add(localWorker);
+
   m.add(
     "minerdeck_machine_up",
     "gauge",
@@ -92,7 +101,7 @@ export function renderMetrics(state: State, now = new Date()): string {
   const agentNames = [...new Set([...c.agents.map((a) => a.name), ...state.agents.keys()])];
   for (const name of agentNames) {
     const r = state.agents.get(name);
-    const fresh = r != null && t - r.seenAt < AGENT_FRESH_MS;
+    const fresh = r != null && isAgentFresh(r.seenAt, t);
     m.add(
       "minerdeck_machine_up",
       "gauge",
@@ -100,13 +109,23 @@ export function renderMetrics(state: State, now = new Date()): string {
       { machine: name, source: "agent" },
       flag(fresh && r.miner != null),
     );
-    if (fresh) liveAgents.push({ name: name, miner: r.miner, gpus: r.gpus });
+    if (fresh) {
+      liveAgents.push({ name, miner: r.miner, gpus: r.gpus });
+      if (r.miner && r.worker) coveredWorkers.add(r.worker);
+    }
   }
-  for (const mc of snap.machines)
-    if (mc.source === "pool")
-      m.add("minerdeck_machine_up", "gauge", machineUp, { machine: mc.name, source: "pool" }, 1);
+  // Include both online and known offline pool-only workers when the pool poll succeeded so `== 0` alerts fire.
+  if (poolOk) {
+    for (const w of snap.workers) {
+      if (coveredWorkers.has(w.name)) continue;
+      m.add("minerdeck_machine_up", "gauge", machineUp, { machine: w.name, source: "pool" }, flag(w.online));
+    }
+  }
 
-  for (const mc of snap.machines) {
+  // Omit pool-only machines from live metrics when the latest pool poll failed.
+  const activeMachines = poolOk ? snap.machines : snap.machines.filter((mc) => mc.source !== "pool");
+
+  for (const mc of activeMachines) {
     const base = { machine: mc.name, source: mc.source };
     m.add(
       "minerdeck_machine_hashrate_hashes_per_second",
@@ -117,7 +136,7 @@ export function renderMetrics(state: State, now = new Date()): string {
     );
     m.add("minerdeck_machine_power_watts", "gauge", "Total GPU power draw.", base, mc.watts);
     m.add("minerdeck_machine_temperature_celsius", "gauge", "Hottest GPU temperature.", base, mc.tempC);
-    if (snap.network) {
+    if (net) {
       m.add(
         "minerdeck_machine_coins_per_day",
         "gauge",
@@ -139,7 +158,7 @@ export function renderMetrics(state: State, now = new Date()): string {
         { ...base, coin, currency },
         mc.breakEven,
       );
-      if (snap.price) {
+      if (q) {
         m.add(
           "minerdeck_machine_revenue_per_day",
           "gauge",
@@ -158,7 +177,7 @@ export function renderMetrics(state: State, now = new Date()): string {
     }
   }
 
-  // ---- GPUs and share counters: this PC and agents that reported in the last 30 s
+  // ---- GPUs and share counters: this PC and agents that reported within AGENT_FRESH_MS
   const rigs = [
     { name: local, source: "local", miner: state.local.miner, gpus: state.local.gpus },
     ...liveAgents.map((a) => ({ ...a, source: "agent" })),
@@ -209,9 +228,8 @@ export function renderMetrics(state: State, now = new Date()): string {
     "gauge",
     "1 if the last pool API poll succeeded.",
     { coin },
-    flag(state.pool.error == null && (state.pool.updatedAt > 0 || state.pool.network != null)),
+    flag(poolOk && (state.pool.updatedAt > 0 || state.pool.network != null)),
   );
-  const net = snap.network;
   if (net) {
     m.add(
       "minerdeck_pool_network_hashrate_hashes_per_second",
@@ -237,7 +255,6 @@ export function renderMetrics(state: State, now = new Date()): string {
     m.add("minerdeck_pool_network_block_height", "gauge", "Current block height.", { coin }, net.height);
     m.add("minerdeck_pool_fee_ratio", "gauge", "Pool fee (0-1).", { coin }, net.poolFee);
   }
-  const acct = snap.account;
   if (acct) {
     m.add(
       "minerdeck_pool_balance_confirmed_coins",
@@ -267,18 +284,17 @@ export function renderMetrics(state: State, now = new Date()): string {
       { coin },
       acct.totalPaid,
     );
+    const eta = snap.totals.payout.confirmedInHours;
+    m.add(
+      "minerdeck_pool_estimated_payout_seconds",
+      "gauge",
+      "Estimated time until the next payout.",
+      { coin },
+      eta == null ? null : eta * 3600,
+    );
   }
-  const eta = snap.totals.payout.confirmedInHours;
-  m.add(
-    "minerdeck_pool_estimated_payout_seconds",
-    "gauge",
-    "Estimated time until the next payout.",
-    { coin },
-    eta == null ? null : eta * 3600,
-  );
 
   // ---- price and electricity
-  const q = snap.price;
   if (q) {
     const l = { coin, currency };
     m.add("minerdeck_coin_price", "gauge", "Coin price.", l, q.price);
@@ -323,15 +339,18 @@ export function renderMetrics(state: State, now = new Date()): string {
     "gauge",
     "Hashrate of all machines.",
     { coin },
-    sum(snap.machines.map((x) => x.hashrate)) ?? 0,
+    sum(activeMachines.map((x) => x.hashrate)),
   );
   m.add(
     "minerdeck_total_power_watts",
     "gauge",
     "Power draw of all machines that report it.",
     {},
-    sum(snap.machines.map((x) => x.watts)),
+    sum(activeMachines.map((x) => x.watts)),
   );
+  // Only export fleet power-cost-derived metrics when every included machine reports power,
+  // so pool-only workers with unknown wattage never undercount fleet power or overstate profit.
+  const allPowerKnown = activeMachines.length > 0 && activeMachines.every((x) => x.powerCostPerDay != null);
   if (net) {
     m.add(
       "minerdeck_total_coins_per_day",
@@ -340,27 +359,29 @@ export function renderMetrics(state: State, now = new Date()): string {
       { coin },
       tot.coinsPerDay,
     );
-    m.add(
-      "minerdeck_total_power_cost_per_day",
-      "gauge",
-      "Electricity cost per day, all machines.",
-      { currency },
-      tot.powerCostPerDay,
-    );
-    m.add(
-      "minerdeck_total_heat_credit_per_day",
-      "gauge",
-      "Value of mining heat offsetting home heating, per day.",
-      { currency },
-      tot.heatCreditPerDay,
-    );
-    m.add(
-      "minerdeck_total_break_even_price",
-      "gauge",
-      "Coin price at which all machines break even.",
-      { coin, currency },
-      tot.breakEven,
-    );
+    if (allPowerKnown) {
+      m.add(
+        "minerdeck_total_power_cost_per_day",
+        "gauge",
+        "Electricity cost per day, all machines.",
+        { currency },
+        tot.powerCostPerDay,
+      );
+      m.add(
+        "minerdeck_total_heat_credit_per_day",
+        "gauge",
+        "Value of mining heat offsetting home heating, per day.",
+        { currency },
+        tot.heatCreditPerDay,
+      );
+      m.add(
+        "minerdeck_total_break_even_price",
+        "gauge",
+        "Coin price at which all machines break even.",
+        { coin, currency },
+        tot.breakEven,
+      );
+    }
     if (q) {
       m.add(
         "minerdeck_total_revenue_per_day",
@@ -369,13 +390,15 @@ export function renderMetrics(state: State, now = new Date()): string {
         { coin, currency },
         tot.revenuePerDay,
       );
-      m.add(
-        "minerdeck_total_profit_per_day",
-        "gauge",
-        "Projected profit per day incl. heating credit.",
-        { coin, currency },
-        tot.profitPerDay,
-      );
+      if (allPowerKnown) {
+        m.add(
+          "minerdeck_total_profit_per_day",
+          "gauge",
+          "Projected profit per day incl. heating credit.",
+          { coin, currency },
+          tot.profitPerDay,
+        );
+      }
     }
   }
 

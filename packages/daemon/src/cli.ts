@@ -414,7 +414,7 @@ async function main(): Promise<void> {
   }
 
   if (args[0] === "metrics-token") {
-    await cmdMetricsToken(store);
+    await cmdMetricsToken(store, port);
     return;
   }
 

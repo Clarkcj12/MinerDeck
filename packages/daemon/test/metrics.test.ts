@@ -210,8 +210,9 @@ describe("Prometheus exposition", () => {
     expect(samples.get('minerdeck_coin_price_live{coin="pearl",currency="USD"}')).toBe(0);
   });
 
-  it("without a price, keeps coins and costs but never reports profit as minus the power bill", () => {
+  it("without a price, keeps coins and costs (when all machines report power) and never reports profit", () => {
     const s = fullState();
+    s.pool.workers = []; // all active machines report power
     s.price.quote = null;
     const { samples } = parse(renderMetrics(s, NOW));
     const keys = [...samples.keys()];
@@ -229,6 +230,71 @@ describe("Prometheus exposition", () => {
     ).toBeGreaterThan(0);
     expect(samples.get('minerdeck_total_power_cost_per_day{currency="USD"}')).toBeGreaterThan(0);
     expect(samples.get('minerdeck_coin_price_live{coin="pearl",currency="USD"}')).toBe(0);
+  });
+
+  it("omits stale cached pool/price metrics when the latest poll failed", () => {
+    const s = fullState();
+    // Simulate a failed poll that leaves previously cached network/account/quote objects in State
+    s.pool.error = "503 Service Unavailable";
+    s.price.error = "Coinbase timeout";
+    const { samples } = parse(renderMetrics(s, NOW));
+    const keys = [...samples.keys()];
+    expect(samples.get('minerdeck_pool_scrape_ok{coin="pearl"}')).toBe(0);
+    expect(samples.get('minerdeck_coin_price_live{coin="pearl",currency="USD"}')).toBe(0);
+    expect(
+      keys.some((k) =>
+        /pool_network|pool_balance|pool_payout|pool_total_paid|pool_estimated|pool_fee|coins_per_day|revenue|profit|break_even|coin_price\b|change_24h|price_timestamp|source="pool"/.test(
+          k,
+        ),
+      ),
+    ).toBe(false);
+    // Local & fresh agent hardware metrics stay intact
+    expect(samples.get('minerdeck_machine_up{machine="desktop",source="local"}')).toBe(1);
+    expect(samples.get('minerdeck_machine_up{machine="laptop",source="agent"}')).toBe(1);
+  });
+
+  it("emits machine_up 0 for offline pool-only workers and omits incomplete fleet power costs", () => {
+    const s = fullState();
+    s.pool.workers.push({
+      name: "shed-rig",
+      online: false,
+      hashrate30m: 0,
+      hashrate3h: 0,
+      hashrate24h: 0,
+      valid: 10,
+      stale: 0,
+      invalid: 0,
+      lastShareAt: new Date(NOW.getTime() - 3_600_000),
+    });
+    const { samples } = parse(renderMetrics(s, NOW));
+    expect(samples.get('minerdeck_machine_up{machine="garage-rig",source="pool"}')).toBe(1);
+    expect(samples.get('minerdeck_machine_up{machine="shed-rig",source="pool"}')).toBe(0);
+    // garage-rig has unknown power -> fleet power-cost-derived metrics must be omitted (not undercounted)
+    expect(samples.has('minerdeck_total_power_cost_per_day{currency="USD"}')).toBe(false);
+    expect(samples.has('minerdeck_total_heat_credit_per_day{currency="USD"}')).toBe(false);
+    expect(samples.has('minerdeck_total_break_even_price{coin="pearl",currency="USD"}')).toBe(false);
+    expect(samples.has('minerdeck_total_profit_per_day{coin="pearl",currency="USD"}')).toBe(false);
+    // Revenue and coins remain available since every machine has hashrate
+    expect(samples.get('minerdeck_total_revenue_per_day{coin="pearl",currency="USD"}')).toBeGreaterThan(0);
+  });
+
+  it("omits total hashrate when no machines report and agrees on the exact 30 s agent freshness boundary", () => {
+    const empty = fullState();
+    empty.local.miner = null;
+    empty.agents.clear();
+    empty.pool.workers = [];
+    const emptySamples = parse(renderMetrics(empty, NOW)).samples;
+    expect(emptySamples.has('minerdeck_total_hashrate_hashes_per_second{coin="pearl"}')).toBe(false);
+
+    const edge = fullState();
+    edge.agents.get("laptop")!.seenAt = NOW.getTime() - 30_000; // exactly 30 s old
+    const edgeSamples = parse(renderMetrics(edge, NOW)).samples;
+    expect(edgeSamples.get('minerdeck_machine_up{machine="laptop",source="agent"}')).toBe(1);
+    expect(
+      edgeSamples.get(
+        'minerdeck_machine_hashrate_hashes_per_second{machine="laptop",source="agent",coin="pearl"}',
+      ),
+    ).toBe(60e12);
   });
 
   it("stays a valid scrape when an agent has the same name as this PC", () => {
@@ -255,20 +321,36 @@ describe("Prometheus exposition", () => {
     ).toBe(60);
   });
 
-  it("metrics-token stores only a SHA-256 of a fresh random token each time", async () => {
+  it("metrics-token stores only a SHA-256, uses configured/override port, and serializes concurrent writes", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "minerdeck-token-"));
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const logged: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((...args) => logged.push(args.join(" ")));
     try {
       const store = new Store(dir);
-      const t1 = await cmdMetricsToken(store);
-      const h1 = (await store.loadSecrets()).metricsTokenHash;
-      expect(h1).toBe(createHash("sha256").update(t1).digest("hex"));
+      const cfg = testConfig();
+      cfg.server.port = 9420;
+      await store.saveConfig(cfg);
+
+      // Concurrent secrets update + metrics-token must not drop either field
+      const [t1] = await Promise.all([
+        cmdMetricsToken(store),
+        store.updateSecrets((s) => {
+          s.agents = { ...s.agents, laptop: "agent-key-123" };
+        }),
+      ]);
+      const sec1 = await store.loadSecrets();
+      expect(sec1.metricsTokenHash).toBe(createHash("sha256").update(t1).digest("hex"));
+      expect(sec1.agents?.laptop).toBe("agent-key-123");
       expect(readFileSync(path.join(dir, "secrets.json"), "utf8")).not.toContain(t1);
-      const t2 = await cmdMetricsToken(store);
+      expect(logged.join("\n")).toContain('"<this-pc>:9420"');
+
+      logged.length = 0;
+      const t2 = await cmdMetricsToken(store, 9999);
       expect(t2).not.toBe(t1);
       expect((await store.loadSecrets()).metricsTokenHash).toBe(
         createHash("sha256").update(t2).digest("hex"),
       );
+      expect(logged.join("\n")).toContain('"<this-pc>:9999"');
     } finally {
       log.mockRestore();
       await rm(dir, { recursive: true, force: true });
