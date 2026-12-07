@@ -24,6 +24,12 @@ export interface HistoryPoint {
   watts: number | null;
 }
 
+export const AGENT_FRESH_MS = 30_000;
+
+export function isAgentFresh(seenAt: number, nowMs: number): boolean {
+  return nowMs - seenAt <= AGENT_FRESH_MS;
+}
+
 export interface AgentReport {
   name: string;
   worker: string | null;
@@ -38,6 +44,8 @@ export interface AgentReport {
   autoStopReason?: string | null;
   tune?: TuneProgress | null;
   alerts?: string[];
+  /** The user pressed Stop on that rig (optional: older agents don't report it). */
+  userStopped?: boolean;
   seenAt: number;
 }
 
@@ -167,7 +175,7 @@ export class State extends EventEmitter {
       if (localWorker) covered.add(localWorker);
     }
     for (const a of this.agents.values()) {
-      if (!a.miner || now.getTime() - a.seenAt > 30_000) continue;
+      if (!a.miner || !isAgentFresh(a.seenAt, now.getTime())) continue;
       const watts = totalWatts(a.gpus);
       machines.push({
         name: a.name,
@@ -242,7 +250,7 @@ export class State extends EventEmitter {
       },
       agents: [...this.agents.values()].map((a) => ({
         name: a.name,
-        online: now.getTime() - a.seenAt < 30_000,
+        online: isAgentFresh(a.seenAt, now.getTime()),
         profiles: a.profiles,
         activeProfile: a.activeProfile,
         busy: a.busy,

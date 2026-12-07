@@ -136,6 +136,40 @@ describe("collectors + snapshot", () => {
     expect(state.price.live).toBe(false);
   });
 
+  it("never runs two local reads at once, so a slow old read can't overwrite a newer one", async () => {
+    const state = new State(testConfig());
+    let calls = 0;
+    let release!: () => void;
+    const slow: MinerAdapter = {
+      ...fakeMiner(100 * TH),
+      read: async () => {
+        calls++;
+        await new Promise<void>((r) => (release = r));
+        return { miner: "krig", hashrate: 100 * TH, accepted: 1, rejected: 0, stale: 0 };
+      },
+    };
+    const c = new Collectors({
+      state,
+      http: async () => ({}),
+      readTail: async () => null,
+      miners: { krig: slow },
+      pool: fakePool,
+      price: fakePrice(),
+      sensors: [],
+    });
+    const first = c.tickLocal();
+    const second = c.tickLocal(); // the 2 s timer fires while the first read is still running
+    expect(second).toBe(first);
+    await vi.waitFor(() => expect(calls).toBe(1));
+    release();
+    await first;
+    expect(calls).toBe(1);
+    const third = c.tickLocal(); // once done, the next tick reads again
+    await vi.waitFor(() => expect(calls).toBe(2));
+    release();
+    await third;
+  });
+
   it("keeps the last pool data and reports the error when the pool is down", async () => {
     const { state, c } = setup();
     await c.tickPool();
