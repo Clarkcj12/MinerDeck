@@ -1,0 +1,9 @@
+{
+  "name": "MinerDeck",
+  "short_name": "MinerDeck",
+  "description": "Self-hosted mining dashboard and multi-rig control plane",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f1115",
+  "theme_color": "#0f1115"
+}

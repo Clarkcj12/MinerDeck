@@ -94,6 +94,25 @@ export const ScheduleRuleSchema = z
   })
   .strict();
 
+export const PowerMeterSchema = z
+  .object({
+    type: z.enum(["shelly-gen1", "shelly-gen2", "tasmota"]),
+    url: z.url(),
+    /** Relay/meter index (0 for single-channel plugs). */
+    channel: z.number().int().min(0).max(3).default(0),
+    /** Opt-in: allow MinerDeck to trigger a 5-second hard power-cycle on this plug. */
+    allowPowerCycle: z.boolean().default(false),
+  })
+  .strict();
+
+export const HeartbeatSchema = z
+  .object({
+    /** secrets.json values.<key> holding the dead-man ping URL (Healthchecks.io, Uptime Kuma, etc.). */
+    urlSecret: z.string().default("heartbeatUrl"),
+    intervalSec: z.number().int().min(60).max(86_400).default(300),
+  })
+  .strict();
+
 export const ConfigSchema = z
   .object({
     $schema: z.string().optional(),
@@ -147,6 +166,12 @@ export const ConfigSchema = z
     machine: z
       .object({
         name: name,
+        /** Optional fleet group tag (e.g. "office", "garage") for group controls. */
+        group: name.optional(),
+        /** Optional hardware purchase cost in configured fiat currency (for ROI / payback tracking). */
+        hardwareCost: z.number().min(0).max(1_000_000).optional(),
+        /** Optional smart plug / PDU for true AC wall power & hard reboot. */
+        powerMeter: PowerMeterSchema.optional(),
         profiles: z.record(z.string(), ProfileSchema),
         autostartProfile: z.string().optional(),
         watchdog: WatchdogSchema.default(WatchdogSchema.parse({})),
@@ -162,6 +187,10 @@ export const ConfigSchema = z
           .object({
             name: name,
             url: z.url(),
+            /** Optional fleet group tag (e.g. "office", "garage"). */
+            group: name.optional(),
+            /** Optional hardware purchase cost in configured fiat currency. */
+            hardwareCost: z.number().min(0).max(1_000_000).optional(),
             /** SHA-256 fingerprint of the agent's certificate, pinned on first pairing. */
             certFingerprint: z
               .string()
@@ -205,12 +234,22 @@ export const ConfigSchema = z
     alerts: z
       .object({
         maxTempC: z.number().min(40).max(110).default(80),
+        /** Alert when GPU VRAM/memory junction reaches this °C (when sensor exposes memTempC). */
+        maxMemTempC: z.number().min(50).max(125).optional(),
+        /** Alert when GPU fan drops below this % while core temp >= 60 °C (stalled fan detector). */
+        minFanPct: z.number().min(0).max(100).optional(),
+        /** Alert when rejected share percentage exceeds this threshold (after >= 20 shares). */
+        maxRejectedPct: z.number().min(0.5).max(100).optional(),
+        /** Alert when H/W efficiency drops by this % below rolling baseline. */
+        efficiencyDropPct: z.number().min(1).max(100).optional(),
         hashrateDropPct: z.number().min(1).max(100).default(15),
         workerOfflineMinutes: z.number().int().min(1).default(15),
         priceMovePct: z.number().min(1).max(100).default(10),
       })
       .strict()
       .default({ maxTempC: 80, hashrateDropPct: 15, workerOfflineMinutes: 15, priceMovePct: 10 }),
+    /** Optional dead-man switch heartbeat ping (Healthchecks.io, Uptime Kuma, etc.). */
+    heartbeat: HeartbeatSchema.optional(),
     autotune: z
       .object({
         coreLockMHz: z
@@ -268,6 +307,8 @@ export type ThermalProtectionConfig = z.infer<typeof ThermalProtectionSchema>;
 export type BreakevenAutostopConfig = z.infer<typeof BreakevenAutostopSchema>;
 export type TouRule = z.infer<typeof TouRuleSchema>;
 export type ScheduleRule = z.infer<typeof ScheduleRuleSchema>;
+export type PowerMeterConfig = z.infer<typeof PowerMeterSchema>;
+export type HeartbeatConfig = z.infer<typeof HeartbeatSchema>;
 
 export class ConfigError extends Error {
   constructor(public readonly issues: string[]) {

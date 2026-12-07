@@ -118,3 +118,11 @@ export interface PoolRef {
   /** Stratum URL the miner connects to. */
   url: string;
 }
+
+/** Wall-power reading from a smart plug or PDU (Shelly, Tasmota, etc.). */
+export interface PowerReading {
+  watts: number;
+  source: "wall";
+  vendor: "shelly" | "tasmota" | "custom";
+  totalKwh?: number | null;
+}

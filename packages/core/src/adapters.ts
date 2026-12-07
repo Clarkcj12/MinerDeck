@@ -12,6 +12,7 @@ import type {
   NetworkStats,
   Payout,
   PoolRef,
+  PowerReading,
   Quote,
   WorkerStats,
 } from "./types.js";
@@ -124,6 +125,15 @@ export interface GpuSensor {
   read(): Promise<GpuReading[]>;
   /** Optional cleanup hook for streaming sensors (e.g. persistent nvidia-smi -l). */
   stop?(): void;
+}
+
+/** Wall-power meter (smart plug / PDU) measuring real AC power draw and optional hard reboot. */
+export interface PowerMeterAdapter {
+  id: string;
+  displayName: string;
+  allowPowerCycle: boolean;
+  read(http: HttpGet): Promise<PowerReading | null>;
+  powerCycle?(http: HttpGet): Promise<void>;
 }
 
 export interface Notification {

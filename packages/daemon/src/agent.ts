@@ -10,7 +10,7 @@ import type { Config } from "@minerdeck/core";
 import { ipInCidrs, isLoopbackIp, safeEqual } from "./auth.js";
 import type { Autotune } from "./autotune.js";
 import type { ProcessManager } from "./process.js";
-import type { AgentReport, State } from "./state.js";
+import { AGENT_PROTOCOL_VERSION, DAEMON_VERSION, type AgentReport, type State } from "./state.js";
 import type { Secrets } from "./store.js";
 import { PinnedAgentPool, pinnedHttpsJson, type AgentCert } from "./tls.js";
 
@@ -126,11 +126,17 @@ export class AgentServer {
         ? state.config.machine.profiles[state.local.activeProfile]
         : undefined;
       const payload: Omit<AgentReport, "seenAt"> = {
+        protocolVersion: AGENT_PROTOCOL_VERSION,
+        version: DAEMON_VERSION,
+        uptimeSec: Math.floor((Date.now() - state.startedAt) / 1000),
+        sentAt: Date.now(),
         name: state.config.machine.name,
         worker: activeProf?.worker ?? null,
         miner: state.local.miner,
         devFee: state.local.devFee,
         gpus: state.local.gpus,
+        wallWatts: state.local.wallWatts,
+        powerSource: state.local.powerSource,
         profiles,
         activeProfile: state.local.activeProfile,
         busy: state.busy,
@@ -266,6 +272,7 @@ export class AgentPoller {
     try {
       const base = ag.url.replace(/\/+$/, "");
       const url = base.endsWith("/agent") ? base : `${base}/agent`;
+      const t0 = Date.now();
       const report = await pinnedHttpsJson<Omit<AgentReport, "seenAt">>(url, {
         method: "GET",
         headers: { "X-Agent-Key": key },
@@ -273,7 +280,17 @@ export class AgentPoller {
         timeoutMs: 4_000,
         pool: this.pool,
       });
-      this.d.state.agents.set(ag.name, { ...report, name: ag.name, seenAt: Date.now() });
+      const t1 = Date.now();
+      const pollLatencyMs = Math.max(0, t1 - t0);
+      const clockSkewMs =
+        typeof report.sentAt === "number" ? Math.round(t1 - report.sentAt - pollLatencyMs / 2) : undefined;
+      this.d.state.agents.set(ag.name, {
+        ...report,
+        name: ag.name,
+        pollLatencyMs,
+        ...(clockSkewMs !== undefined ? { clockSkewMs } : {}),
+        seenAt: t1,
+      });
       this.d.state.changed();
     } catch {
       // Keep last report; snapshot() marks online=false after 30s stale.

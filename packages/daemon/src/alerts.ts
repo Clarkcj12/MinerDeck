@@ -42,7 +42,7 @@ interface Rule {
   title: string;
   message: string;
   recovered: string;
-  priority: 3 | 4;
+  priority: 3 | 4 | 5;
 }
 
 interface Watched {
@@ -57,6 +57,9 @@ interface Watched {
   fresh: boolean;
   hashrate: number | null;
   tempC: number | null;
+  gpus: State["local"]["gpus"];
+  miner: State["local"]["miner"];
+  watts: number | null;
   profile: string | null;
   worker: string | null;
 }
@@ -94,6 +97,8 @@ export class AlertChecker {
   private touched = new Set<string>();
   private samples = new Map<string, { profile: string | null; points: Array<{ t: number; h: number }> }>();
   private lockedBaseline = new Map<string, number>();
+  private effSamples = new Map<string, { profile: string | null; points: Array<{ t: number; e: number }> }>();
+  private lockedEffBaseline = new Map<string, number>();
   /** Last time each machine / pool worker was known to be working (or deliberately stopped). */
   private okAt = new Map<string, number>();
   /** Pool workers that don't belong to this PC or a paired agent, once seen online. */
@@ -109,13 +114,14 @@ export class AlertChecker {
     for (const m of machines) {
       this.checkTemp(m, now);
       this.checkHashrate(m, now);
+      this.checkExtendedHealth(m, now);
     }
     this.checkOffline(machines, now);
     this.checkPrice(now);
 
     for (const key of this.slots.keys()) if (!this.touched.has(key)) this.slots.delete(key);
     const ids = new Set(machines.map((m) => m.id));
-    for (const map of [this.samples, this.lockedBaseline, this.okAt])
+    for (const map of [this.samples, this.lockedBaseline, this.effSamples, this.lockedEffBaseline, this.okAt])
       for (const k of map.keys()) if (!ids.has(k) && !k.startsWith("pool:")) map.delete(k);
 
     const active = [...this.slots.entries()]
@@ -149,6 +155,15 @@ export class AlertChecker {
         fresh: localFresh,
         hashrate: localFresh ? (state.local.miner?.hashrate ?? null) : null,
         tempC: localFresh ? maxTemp(state.local.gpus.map((g) => g.tempC)) : null,
+        gpus: localFresh ? state.local.gpus : [],
+        miner: localFresh ? state.local.miner : null,
+        watts: localFresh
+          ? (state.local.wallWatts ??
+            state.local.gpus.reduce<number | null>(
+              (acc, g) => (g.watts != null ? (acc ?? 0) + g.watts : acc),
+              null,
+            ))
+          : null,
         profile: localProfile,
         worker: c.machine.profiles[localProfile ?? ""]?.worker ?? null,
       },
@@ -170,6 +185,12 @@ export class AlertChecker {
         fresh,
         hashrate: fresh ? (r.miner?.hashrate ?? null) : null,
         tempC: fresh ? maxTemp(r.gpus.map((g) => g.tempC)) : null,
+        gpus: fresh ? r.gpus : [],
+        miner: fresh ? r.miner : null,
+        watts: fresh
+          ? (r.wallWatts ??
+            r.gpus.reduce<number | null>((acc, g) => (g.watts != null ? (acc ?? 0) + g.watts : acc), null))
+          : null,
         profile: fresh ? r.activeProfile : null,
         // Before the first report, assume the pool worker is named after the agent.
         worker: r?.worker ?? ag.name,
@@ -249,6 +270,127 @@ export class AlertChecker {
     });
     const slot = this.slots.get(key);
     if (!slot?.active && !slot?.pendingSince) this.lockedBaseline.delete(m.id);
+  }
+
+  /** Optional extended GPU & miner health rules (VRAM temp, stalled fan, rejected shares, H/W drop). */
+  private checkExtendedHealth(m: Watched, now: number): void {
+    const rules = this.d.state.config.alerts;
+    const unit = this.d.state.config.tempUnit;
+
+    if (rules.maxMemTempC != null) {
+      const key = `memtemp:${m.id}`;
+      const memTempC = maxTemp(m.gpus.map((g) => g.memTempC ?? null));
+      if (m.suppressed || !m.fresh || memTempC == null) {
+        this.silentClear(key);
+      } else {
+        const t = formatTemp(memTempC, unit);
+        this.step(key, now, {
+          raise: memTempC >= rules.maxMemTempC,
+          clear: memTempC <= rules.maxMemTempC - 3,
+          onMs: 30_000,
+          offMs: 30_000,
+          title: "High GPU memory temperature",
+          message: `${m.name}: VRAM at ${t} (alert at ${formatTemp(rules.maxMemTempC, unit)})`,
+          recovered: `${m.name}: VRAM back to ${t}`,
+          priority: 4,
+        });
+      }
+    }
+
+    if (rules.minFanPct != null) {
+      const key = `fan:${m.id}`;
+      if (m.suppressed || !m.fresh) {
+        this.silentClear(key);
+      } else {
+        const stalled = m.gpus.find(
+          (g) => g.fanPct != null && g.tempC != null && g.tempC >= 60 && g.fanPct < rules.minFanPct!,
+        );
+        const healthy = m.gpus.every(
+          (g) => g.fanPct == null || g.tempC == null || g.tempC < 57 || g.fanPct >= rules.minFanPct! + 5,
+        );
+        this.step(key, now, {
+          raise: stalled != null,
+          clear: healthy,
+          onMs: 30_000,
+          offMs: 30_000,
+          title: "GPU fan stalled / low",
+          message: stalled
+            ? `${m.name} GPU ${stalled.index}: fan ${Math.round(stalled.fanPct!)}% (< ${rules.minFanPct}%) at ${formatTemp(stalled.tempC!, unit)}`
+            : `${m.name}: GPU fan low`,
+          recovered: `${m.name}: GPU fan back to normal`,
+          priority: 5,
+        });
+      }
+    }
+
+    if (rules.maxRejectedPct != null) {
+      const key = `rejected:${m.id}`;
+      const total = m.miner ? m.miner.accepted + m.miner.rejected : 0;
+      if (m.suppressed || !m.fresh || !m.miner || total < 20) {
+        this.silentClear(key);
+      } else {
+        const rejPct = (m.miner.rejected / total) * 100;
+        this.step(key, now, {
+          raise: rejPct >= rules.maxRejectedPct,
+          clear: rejPct <= Math.max(0.5, rules.maxRejectedPct - 1),
+          onMs: 60_000,
+          offMs: 60_000,
+          title: "High rejected shares",
+          message: `${m.name}: rejected shares ${rejPct.toFixed(1)}% (${m.miner.rejected}/${total})`,
+          recovered: `${m.name}: rejected share rate back to ${rejPct.toFixed(1)}%`,
+          priority: 4,
+        });
+      }
+    }
+
+    if (rules.efficiencyDropPct != null) {
+      const key = `efficiency:${m.id}`;
+      const eff = m.hashrate != null && m.watts != null && m.watts > 0 ? m.hashrate / m.watts : null;
+      if (m.suppressed || !m.fresh || eff == null || eff <= 0) {
+        this.effSamples.delete(m.id);
+        this.lockedEffBaseline.delete(m.id);
+        this.silentClear(key);
+      } else {
+        let buf = this.effSamples.get(m.id);
+        if (!buf || buf.profile !== m.profile) {
+          buf = { profile: m.profile, points: [] };
+          this.effSamples.set(m.id, buf);
+          this.lockedEffBaseline.delete(m.id);
+          this.silentClear(key);
+        }
+        const last = buf.points.at(-1);
+        if (!last || now - last.t >= SAMPLE_MS) buf.points.push({ t: now, e: eff });
+        while (buf.points.length && buf.points[0]!.t < now - BASELINE_MS) buf.points.shift();
+        this.touched.add(key);
+        if (now - buf.points[0]!.t >= WARMUP_MS) {
+          const recent = buf.points.filter((p) => p.t >= now - 60_000).map((p) => p.e);
+          const older = buf.points.filter((p) => p.t <= now - 120_000).map((p) => p.e);
+          if (recent.length && older.length) {
+            const baseline = this.lockedEffBaseline.get(m.id) ?? median(older);
+            if (baseline > 0) {
+              const current = mean(recent);
+              const pct = rules.efficiencyDropPct;
+              const raise = current <= baseline * (1 - pct / 100);
+              const clear = current >= baseline * (1 - Math.max(2, pct - 5) / 100);
+              if (raise && !this.lockedEffBaseline.has(m.id)) this.lockedEffBaseline.set(m.id, baseline);
+              const dropPct = Math.round((1 - current / baseline) * 100);
+              this.step(key, now, {
+                raise,
+                clear,
+                onMs: 120_000,
+                offMs: 60_000,
+                title: "Efficiency degraded",
+                message: `${m.name}: efficiency (H/W) degraded ${dropPct}%`,
+                recovered: `${m.name}: efficiency (H/W) recovered`,
+                priority: 4,
+              });
+              const slot = this.slots.get(key);
+              if (!slot?.active && !slot?.pendingSince) this.lockedEffBaseline.delete(m.id);
+            }
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -459,8 +601,10 @@ export class AlertEvaluator {
   private lastNotified = new Map<string, number>();
   private activeKeys = new Set<string>();
   private baselines = new Map<string, number>();
+  private effBaselines = new Map<string, number>();
   private lastProfile = new Map<string, string | null>();
   private dropSince = new Map<string, number>();
+  private effDropSince = new Map<string, number>();
   private priceAnchor: { price: number; at: number } | null = null;
   private cooldownMs: number;
 
@@ -494,12 +638,36 @@ export class AlertEvaluator {
     const active: string[] = [];
     const nextActiveKeys = new Set<string>();
 
+    // 1. GPU core temp, VRAM/memory junction temp, and stalled-fan checks (local + online agents)
     const checkGpus = (machine: string, gpus: typeof state.local.gpus) => {
       for (const g of gpus) {
         if (g.tempC != null && g.tempC >= rules.maxTempC) {
           const msg = `${machine} GPU ${g.index} temp ${formatTemp(g.tempC, unit)} (>= ${formatTemp(rules.maxTempC, unit)})`;
           active.push(msg);
           this.emitNotify(`temp:${machine}:${g.index}`, "High GPU temperature", msg, 4, now, nextActiveKeys);
+        }
+        if (rules.maxMemTempC != null && g.memTempC != null && g.memTempC >= rules.maxMemTempC) {
+          const msg = `${machine} GPU ${g.index} VRAM ${formatTemp(g.memTempC, unit)} (>= ${formatTemp(rules.maxMemTempC, unit)})`;
+          active.push(msg);
+          this.emitNotify(
+            `memtemp:${machine}:${g.index}`,
+            "High GPU memory temperature",
+            msg,
+            4,
+            now,
+            nextActiveKeys,
+          );
+        }
+        if (
+          rules.minFanPct != null &&
+          g.fanPct != null &&
+          g.tempC != null &&
+          g.tempC >= 60 &&
+          g.fanPct < rules.minFanPct
+        ) {
+          const msg = `${machine} GPU ${g.index} fan ${Math.round(g.fanPct)}% (< ${rules.minFanPct}%) at ${formatTemp(g.tempC, unit)}`;
+          active.push(msg);
+          this.emitNotify(`fan:${machine}:${g.index}`, "GPU fan stalled / low", msg, 5, now, nextActiveKeys);
         }
       }
     };
@@ -508,50 +676,104 @@ export class AlertEvaluator {
       if (now - ag.seenAt <= 30_000) checkGpus(ag.name, ag.gpus);
     }
 
-    const checkHashrate = (
+    // 2. Hashrate, efficiency (H/W), and rejected-share checks (reset baselines on profile switch!)
+    const checkMachineHealth = (
       machine: string,
       profile: string | null,
-      hashrate: number | null,
+      miner: typeof state.local.miner,
+      watts: number | null,
       pausedOrTuning: boolean,
     ) => {
       const prevProfile = this.lastProfile.get(machine);
       if (prevProfile !== undefined && prevProfile !== profile) {
         this.baselines.delete(machine);
+        this.effBaselines.delete(machine);
         this.dropSince.delete(machine);
+        this.effDropSince.delete(machine);
       }
       this.lastProfile.set(machine, profile);
 
+      const hashrate = miner?.hashrate ?? null;
       if (pausedOrTuning || hashrate == null || hashrate <= 0) {
         this.dropSince.delete(machine);
-        if (pausedOrTuning) this.baselines.delete(machine);
+        this.effDropSince.delete(machine);
+        if (pausedOrTuning) {
+          this.baselines.delete(machine);
+          this.effBaselines.delete(machine);
+        }
         return;
       }
+
+      // Hashrate drop
       const prev = this.baselines.get(machine);
       if (prev == null) {
         this.baselines.set(machine, hashrate);
-        return;
-      }
-      const dropPct = ((prev - hashrate) / prev) * 100;
-      if (dropPct >= rules.hashrateDropPct) {
-        const since = this.dropSince.get(machine) ?? now;
-        this.dropSince.set(machine, since);
-        if (now - since >= 30_000) {
-          const msg = `${machine} hashrate dropped ${dropPct.toFixed(0)}% below baseline`;
-          active.push(msg);
-          this.emitNotify(`hr:${machine}`, "Hashrate drop", msg, 4, now, nextActiveKeys);
-        }
       } else {
-        this.dropSince.delete(machine);
-        this.baselines.set(machine, prev * 0.95 + hashrate * 0.05);
+        const dropPct = ((prev - hashrate) / prev) * 100;
+        if (dropPct >= rules.hashrateDropPct) {
+          const since = this.dropSince.get(machine) ?? now;
+          this.dropSince.set(machine, since);
+          if (now - since >= 30_000) {
+            const msg = `${machine} hashrate dropped ${dropPct.toFixed(0)}% below baseline`;
+            active.push(msg);
+            this.emitNotify(`hr:${machine}`, "Hashrate drop", msg, 4, now, nextActiveKeys);
+          }
+        } else {
+          this.dropSince.delete(machine);
+          this.baselines.set(machine, prev * 0.95 + hashrate * 0.05);
+        }
+      }
+
+      // Efficiency (H/W) degradation
+      if (rules.efficiencyDropPct != null && watts != null && watts > 0) {
+        const eff = hashrate / watts;
+        const prevEff = this.effBaselines.get(machine);
+        if (prevEff == null) {
+          this.effBaselines.set(machine, eff);
+        } else {
+          const effDrop = ((prevEff - eff) / prevEff) * 100;
+          if (effDrop >= rules.efficiencyDropPct) {
+            const since = this.effDropSince.get(machine) ?? now;
+            this.effDropSince.set(machine, since);
+            if (now - since >= 60_000) {
+              const msg = `${machine} efficiency (H/W) degraded ${effDrop.toFixed(0)}%`;
+              active.push(msg);
+              this.emitNotify(`eff:${machine}`, "Efficiency degraded", msg, 4, now, nextActiveKeys);
+            }
+          } else {
+            this.effDropSince.delete(machine);
+            this.effBaselines.set(machine, prevEff * 0.95 + eff * 0.05);
+          }
+        }
+      }
+
+      // High rejected share rate
+      if (rules.maxRejectedPct != null && miner) {
+        const total = miner.accepted + miner.rejected;
+        if (total >= 20) {
+          const rejPct = (miner.rejected / total) * 100;
+          if (rejPct >= rules.maxRejectedPct) {
+            const msg = `${machine} rejected shares ${rejPct.toFixed(1)}% (${miner.rejected}/${total})`;
+            active.push(msg);
+            this.emitNotify(`rej:${machine}`, "High rejected shares", msg, 4, now, nextActiveKeys);
+          }
+        }
       }
     };
     const localPaused = Boolean(
       state.userStopped || state.autoStopped || state.pausedUntil != null || state.busy,
     );
-    checkHashrate(
+    const localWatts =
+      state.local.wallWatts ??
+      state.local.gpus.reduce<number | null>(
+        (acc, g) => (g.watts != null ? (acc ?? 0) + g.watts : acc),
+        null,
+      );
+    checkMachineHealth(
       cfg.machine.name,
       state.local.activeProfile,
-      state.local.miner?.hashrate ?? null,
+      state.local.miner,
+      localWatts,
       localPaused,
     );
     for (const ag of state.agents.values()) {
@@ -559,7 +781,10 @@ export class AlertEvaluator {
         const agPaused = Boolean(
           ag.userStopped || ag.autoStopped || ag.pausedUntil != null || ag.busy || ag.tune?.running,
         );
-        checkHashrate(ag.name, ag.activeProfile, ag.miner?.hashrate ?? null, agPaused);
+        const agWatts =
+          ag.wallWatts ??
+          ag.gpus.reduce<number | null>((acc, g) => (g.watts != null ? (acc ?? 0) + g.watts : acc), null);
+        checkMachineHealth(ag.name, ag.activeProfile, ag.miner, agWatts, agPaused);
       }
     }
 

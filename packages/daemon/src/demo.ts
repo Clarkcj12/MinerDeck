@@ -10,7 +10,7 @@ import { Autotune } from "./autotune.js";
 import { Ledger } from "./ledger.js";
 import { ProcessManager, type ProcessOps, type ProcInfo } from "./process.js";
 import { DashboardServer } from "./server.js";
-import { State } from "./state.js";
+import { AGENT_PROTOCOL_VERSION, DAEMON_VERSION, State } from "./state.js";
 
 const TH = 1e12;
 
@@ -29,6 +29,8 @@ export function demoConfig(port = 8420): Config {
     server: { port, remoteAccess: { enabled: false, allow: ["100.64.0.0/10"] } },
     machine: {
       name: "desktop-demo",
+      group: "office",
+      hardwareCost: 650,
       autostartProfile: "tuned",
       profiles: {
         tuned: {
@@ -248,6 +250,7 @@ export async function startDemo(opts: { port?: number; webDistDir?: string } = {
           name: "NVIDIA GeForce RTX 5070 (Demo)",
           watts: Number((baseW + jitter * 0.7).toFixed(1)),
           tempC: prof === "stock" ? 67 : 58,
+          memTempC: prof === "stock" ? 76 : 66,
           fanPct: prof === "stock" ? 62 : 48,
           coreMHz: prof === "stock" ? 2835 : 2692,
           memMHz: 405,
@@ -255,9 +258,13 @@ export async function startDemo(opts: { port?: number; webDistDir?: string } = {
           vendor: "nvidia",
         },
       ];
+      state.local.wallWatts = Number(((baseW + jitter * 0.7) * 1.15).toFixed(1));
+      state.local.powerSource = "wall";
       state.pushHistory(now);
     } else {
       state.local.miner = null;
+      state.local.wallWatts = 28;
+      state.local.powerSource = "wall";
       state.local.gpus = [
         {
           index: 0,
@@ -272,6 +279,12 @@ export async function startDemo(opts: { port?: number; webDistDir?: string } = {
       ];
     }
     state.agents.set("laptop", {
+      protocolVersion: AGENT_PROTOCOL_VERSION,
+      version: DAEMON_VERSION,
+      uptimeSec: Math.floor((now - state.startedAt) / 1000) + 14_200,
+      sentAt: now - 5,
+      pollLatencyMs: 12,
+      clockSkewMs: 1,
       name: "laptop",
       worker: "laptop",
       miner: {
@@ -283,7 +296,19 @@ export async function startDemo(opts: { port?: number; webDistDir?: string } = {
         stale: 0,
       },
       devFee: 0,
-      gpus: [{ index: 0, name: "RTX 4060 Laptop GPU (Demo)", watts: 86, tempC: 67, vendor: "nvidia" }],
+      gpus: [
+        {
+          index: 0,
+          name: "RTX 4060 Laptop GPU (Demo)",
+          watts: 86,
+          tempC: 67,
+          memTempC: 74,
+          fanPct: 58,
+          vendor: "nvidia",
+        },
+      ],
+      wallWatts: 102,
+      powerSource: "wall",
       profiles: { stock: "KRig stock", tuned: "KRig tuned (2100 MHz)" },
       activeProfile: "tuned",
       busy: null,

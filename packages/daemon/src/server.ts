@@ -6,7 +6,14 @@
  *   - Remote access (opt-in CIDR allowlist): requires scrypt password login -> HttpOnly SameSite=Strict
  *     session cookie, plus per-session CSRF token and Origin/Host checks.
  */
-import { ConfigError, coinsPerDay, monthProjectionKwh, parseConfig, type Config } from "@minerdeck/core";
+import {
+  ConfigError,
+  coinsPerDay,
+  hardwareRoi,
+  monthProjectionKwh,
+  parseConfig,
+  type Config,
+} from "@minerdeck/core";
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readFile, stat, unlink } from "node:fs/promises";
@@ -32,7 +39,7 @@ import type { CsvFormat, Ledger, PayoutRow, PeriodTotal, PoolAudit } from "./led
 import { renderMetrics } from "./metrics.js";
 import type { PairingManager } from "./pairing.js";
 import type { ProcessManager } from "./process.js";
-import type { State } from "./state.js";
+import { AGENT_PROTOCOL_VERSION, DAEMON_VERSION, type State } from "./state.js";
 import type { Secrets } from "./store.js";
 
 const COOKIE_NAME = "minerdeck_session";
@@ -80,6 +87,7 @@ export interface DashboardServerDeps {
   onConfigChanged?: (cfg: Config) => Promise<void> | void;
   updateAgentKeys?: (keys: Record<string, string>) => Promise<void>;
   sendTestNotification?: () => Promise<string>;
+  powerCycle?: () => Promise<string>;
   webDistDir?: string;
 }
 
@@ -230,8 +238,30 @@ export class DashboardServer {
     const projKwh = monthProjectionKwh(led.mtdKwh, currentWatts, now);
     const mtdCost = led.totals.month.powerCost ?? led.mtdKwh * baseRate;
     const remKwh = Math.max(0, projKwh - led.mtdKwh);
+    const cfg = this.d.state.config;
+    const totalHwCost =
+      (cfg.machine.hardwareCost ?? 0) + cfg.agents.reduce((s, ag) => s + (ag.hardwareCost ?? 0), 0);
+    const realizedNet = led.totals.all.netProfitWithHeat ?? led.totals.all.netProfit ?? led.totals.all.value;
+    const groups = [
+      ...new Set(
+        [cfg.machine.group, ...cfg.agents.map((a) => a.group)].filter((g): g is string => Boolean(g)),
+      ),
+    ];
     return {
       ...snap,
+      version: DAEMON_VERSION,
+      protocolVersion: AGENT_PROTOCOL_VERSION,
+      uptimeSec: Math.floor((now.getTime() - this.d.state.startedAt) / 1000),
+      groups,
+      powerCycleAvailable: Boolean(this.d.powerCycle && cfg.machine.powerMeter?.allowPowerCycle),
+      hardwareRoi:
+        totalHwCost > 0
+          ? hardwareRoi({
+              cost: totalHwCost,
+              realizedNet,
+              dailyProfit: snap.totals.profitPerDay,
+            })
+          : null,
       tune: this.d.autotune?.progress ?? null,
       tuneHistory: this.d.autotune?.history ?? [],
       ledger: led.totals,
@@ -592,6 +622,20 @@ export class DashboardServer {
           return;
         }
         result = this.d.autotune.cancel();
+      } else if (action === "power-cycle") {
+        if (!this.d.powerCycle || !this.d.state.config.machine.powerMeter?.allowPowerCycle) {
+          sendJson(res, 400, { error: "smart-plug power-cycle is not enabled" });
+          return;
+        }
+        try {
+          result = await this.d.powerCycle();
+          this.d.ledger.audit(kind, "power-cycle", this.d.state.config.machine.name, result);
+        } catch (e) {
+          const msg = (e as Error).message;
+          this.d.ledger.audit(kind, "power-cycle", this.d.state.config.machine.name, msg);
+          sendJson(res, 500, { error: msg });
+          return;
+        }
       } else {
         sendJson(res, 400, { error: "unknown action" });
         return;
@@ -619,26 +663,35 @@ export class DashboardServer {
         return;
       }
       const mins = typeof body.minutes === "number" ? body.minutes : 120;
-      const localRes = this.d.autotune?.running
-        ? "skipped (autotune running)"
-        : action === "pause"
-          ? this.d.processManager.control({ pauseMinutes: mins }, kind)
-          : this.d.processManager.control(action, kind);
+      const group = typeof body.group === "string" && body.group.trim() ? body.group.trim() : null;
+      const localMatches = !group || this.d.state.config.machine.group === group;
+      const localRes = !localMatches
+        ? "skipped (group mismatch)"
+        : this.d.autotune?.running
+          ? "skipped (autotune running)"
+          : action === "pause"
+            ? this.d.processManager.control({ pauseMinutes: mins }, kind)
+            : this.d.processManager.control(action, kind);
       const agentResults: Record<string, string> = {};
       if (this.d.agents) {
         const agBody: AgentControlBody = action === "pause" ? { action: "pause", minutes: mins } : { action };
         await Promise.all(
-          this.d.state.config.agents.map(async (ag) => {
-            const rep = this.d.state.agents.get(ag.name);
-            if (rep?.tune?.running) {
-              agentResults[ag.name] = "skipped (autotune running)";
-              return;
-            }
-            agentResults[ag.name] = await this.d.agents!.control(ag.name, agBody);
-          }),
+          this.d.state.config.agents
+            .filter((ag) => !group || ag.group === group)
+            .map(async (ag) => {
+              const rep = this.d.state.agents.get(ag.name);
+              if (rep?.tune?.running) {
+                agentResults[ag.name] = "skipped (autotune running)";
+                return;
+              }
+              agentResults[ag.name] = await this.d.agents!.control(ag.name, agBody);
+            }),
         );
       }
-      this.d.ledger.audit(kind, `fleet:${action}`, action === "pause" ? `${mins}m` : "", "ok");
+      const detail = [group ? `group=${group}` : "", action === "pause" ? `${mins}m` : ""]
+        .filter(Boolean)
+        .join(" ");
+      this.d.ledger.audit(kind, `fleet:${action}`, detail, "ok");
       sendJson(res, 200, { result: "ok", local: localRes, agents: agentResults });
       return;
     }

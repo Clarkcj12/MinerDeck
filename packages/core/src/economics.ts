@@ -242,6 +242,34 @@ export function formatFiat(amount: number, currency = "USD", digits = 2): string
   return sym ? `${sign}${sym}${abs}` : `${sign}${abs} ${code}`;
 }
 
+/** Hardware ROI & payback estimate given purchase cost, cumulative net profit, and live daily profit. */
+export interface HardwareRoi {
+  cost: number;
+  recovered: number;
+  remaining: number;
+  pctRecovered: number;
+  paybackDays: number | null;
+}
+
+export function hardwareRoi(input: {
+  cost: number;
+  realizedNet: number;
+  dailyProfit: number;
+}): HardwareRoi | null {
+  if (!(input.cost > 0)) return null;
+  const recovered = Math.max(0, input.realizedNet);
+  const remaining = Math.max(0, input.cost - recovered);
+  const pctRecovered = Math.min(100, (recovered / input.cost) * 100);
+  const paybackDays = remaining <= 0 ? 0 : input.dailyProfit > 0 ? remaining / input.dailyProfit : null;
+  return {
+    cost: Math.round(input.cost * 100) / 100,
+    recovered: Math.round(recovered * 100) / 100,
+    remaining: Math.round(remaining * 100) / 100,
+    pctRecovered: Math.round(pctRecovered * 10) / 10,
+    paybackDays: paybackDays == null ? null : Math.ceil(paybackDays),
+  };
+}
+
 /** "121.6 TH/s" style formatting for display. */
 export function formatHashrate(hs: number, digits = 1): string {
   for (const [div, unit] of UNITS) if (hs >= div) return `${(hs / div).toFixed(digits)} ${unit}`;
