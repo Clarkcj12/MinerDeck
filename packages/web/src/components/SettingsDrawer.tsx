@@ -69,6 +69,7 @@ interface MinerDeckConfig {
     group?: string;
     hardwareCost?: number;
     powerMeter?: PowerMeterCfg;
+    preventSleep?: "mining" | "always" | "off";
     profiles: Record<string, ProfileCfg>;
     autostartProfile?: string;
     watchdog: {
@@ -597,6 +598,26 @@ export function SettingsDrawer({ csrfToken, onClose, onSaved }: Props) {
                   />
                 </label>
               </div>
+
+              <label>
+                <span className="label">Prevent OS sleep</span>
+                <select
+                  value={cfg.machine.preventSleep ?? "mining"}
+                  onChange={(e) =>
+                    setCfg({
+                      ...cfg,
+                      machine: {
+                        ...cfg.machine,
+                        preventSleep: e.target.value as "mining" | "always" | "off",
+                      },
+                    })
+                  }
+                >
+                  <option value="mining">While mining (default — display can still turn off)</option>
+                  <option value="always">Always while MinerDeck is running</option>
+                  <option value="off">Off (allow OS sleep)</option>
+                </select>
+              </label>
 
               <div className="section-box">
                 <label className="check-row">

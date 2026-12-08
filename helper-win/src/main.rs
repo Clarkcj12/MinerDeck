@@ -1,4 +1,4 @@
-//! minerdeck-ctrlc — three small jobs Node can't do cleanly on Windows:
+//! minerdeck-ctrlc — four small jobs Node can't do cleanly on Windows:
 //!
 //!   minerdeck-ctrlc stop <pid>
 //!       Deliver Ctrl+C to the console <pid> is attached to, as if the key were pressed in its
@@ -15,8 +15,13 @@
 //!       List running processes whose image name matches any given name (case-insensitive) via
 //!       CreateToolhelp32Snapshot, printing "<pid> <ppid> <name>" per line (~1 ms vs PowerShell).
 //!
+//!   minerdeck-ctrlc keep-awake
+//!       Hold SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) until stdin closes
+//!       (so the display may turn off, idle system sleep is prevented, and a parent crash releases
+//!       the lock automatically).
+//!
 //! Exit codes: 0 ok · 2 attach failed (process gone / no console / access denied)
-//!             3 send failed · 4 launch failed · 5 list failed · 64 bad usage
+//!             3 send failed · 4 launch failed · 5 list failed · 6 keep-awake failed · 64 bad usage
 //! No dependencies — kernel32 calls and std only.
 
 #[cfg(windows)]
@@ -47,6 +52,7 @@ mod win {
         pub fn Process32FirstW(snap: *mut core::ffi::c_void, pe: *mut ProcessEntry32W) -> i32;
         pub fn Process32NextW(snap: *mut core::ffi::c_void, pe: *mut ProcessEntry32W) -> i32;
         pub fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        pub fn SetThreadExecutionState(es_flags: u32) -> u32;
     }
     pub const CTRL_C_EVENT: u32 = 0;
     pub const STD_INPUT_HANDLE: u32 = -10i32 as u32;
@@ -56,12 +62,14 @@ mod win {
     pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     pub const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    pub const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    pub const ES_CONTINUOUS: u32 = 0x8000_0000;
 }
 
 #[cfg(windows)]
 fn usage() -> ! {
     eprintln!(
-        "usage: minerdeck-ctrlc stop <pid>\n       minerdeck-ctrlc launch <exe> [args...]\n       minerdeck-ctrlc list <exe1> [exe2...]"
+        "usage: minerdeck-ctrlc stop <pid>\n       minerdeck-ctrlc launch <exe> [args...]\n       minerdeck-ctrlc list <exe1> [exe2...]\n       minerdeck-ctrlc keep-awake"
     );
     std::process::exit(64);
 }
@@ -163,6 +171,32 @@ fn launch(exe: &str, args: &[String]) -> ! {
 }
 
 #[cfg(windows)]
+fn keep_awake() -> ! {
+    use std::io::{Read, Write};
+    // SAFETY: SetThreadExecutionState takes a plain bitmask and affects only this thread.
+    let prev = unsafe { win::SetThreadExecutionState(win::ES_CONTINUOUS | win::ES_SYSTEM_REQUIRED) };
+    if prev == 0 {
+        eprintln!("SetThreadExecutionState failed");
+        std::process::exit(6);
+    }
+    let _ = writeln!(std::io::stdout(), "ok");
+    let _ = std::io::stdout().flush();
+    // Block until parent closes stdin (or dies); exit releases the execution state cleanly.
+    let mut buf = [0u8; 64];
+    let mut stdin = std::io::stdin();
+    loop {
+        match stdin.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    unsafe {
+        win::SetThreadExecutionState(win::ES_CONTINUOUS);
+    }
+    std::process::exit(0);
+}
+
+#[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -172,6 +206,7 @@ fn main() {
         },
         Some("launch") if args.len() >= 2 => launch(&args[1], &args[2..]),
         Some("list") if args.len() >= 2 => list(&args[1..]),
+        Some("keep-awake") => keep_awake(),
         _ => usage(),
     }
 }

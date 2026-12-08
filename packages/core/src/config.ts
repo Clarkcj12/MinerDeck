@@ -172,6 +172,13 @@ export const ConfigSchema = z
         hardwareCost: z.number().min(0).max(1_000_000).optional(),
         /** Optional smart plug / PDU for true AC wall power & hard reboot. */
         powerMeter: PowerMeterSchema.optional(),
+        /**
+         * Prevent OS idle sleep (display can still turn off):
+         *   - "mining" (default): keep awake while a miner is running or autotuning
+         *   - "always": keep awake whenever the daemon/agent is running
+         *   - "off": never inhibit sleep
+         */
+        preventSleep: z.enum(["mining", "always", "off"]).default("mining"),
         profiles: z.record(z.string(), ProfileSchema),
         autostartProfile: z.string().optional(),
         watchdog: WatchdogSchema.default(WatchdogSchema.parse({})),

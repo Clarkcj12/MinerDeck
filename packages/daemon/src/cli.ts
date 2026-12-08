@@ -40,6 +40,7 @@ import { ProcessManager, defaultOps } from "./process.js";
 import { DashboardServer } from "./server.js";
 import { installService, uninstallService } from "./service.js";
 import { SetupServer } from "./setup.js";
+import { SleepInhibitor } from "./sleep-inhibit.js";
 import { State } from "./state.js";
 import { Store, type Secrets } from "./store.js";
 import { loadOrCreateAgentCert } from "./tls.js";
@@ -235,6 +236,7 @@ async function cmdAgent(store: Store, port: number): Promise<void> {
     startedAt: Date.now(),
   });
   const alertChecker = new AlertChecker({ state, tuning: () => autotune.running });
+  const sleepInhibitor = new SleepInhibitor({ state, tuning: () => autotune.running });
 
   const server = new AgentServer({
     state,
@@ -245,9 +247,11 @@ async function cmdAgent(store: Store, port: number): Promise<void> {
   });
   const bound = await server.listen(port);
   collectors.start();
+  sleepInhibitor.tick();
   const wdTimer = setInterval(() => {
     watchdog.tick();
     alertChecker.tick();
+    sleepInhibitor.tick();
   }, 2_000);
 
   console.log(`MinerDeck agent "${cfg.machine.name}" listening on https://0.0.0.0:${bound}`);
@@ -256,6 +260,7 @@ async function cmdAgent(store: Store, port: number): Promise<void> {
 
   const shutdown = async () => {
     clearInterval(wdTimer);
+    sleepInhibitor.stop();
     collectors.stop();
     await server.close();
     process.exit(0);
@@ -339,6 +344,7 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
     startedAt: Date.now(),
   });
   const alertChecker = new AlertChecker({ state, notify, tuning: () => autotune.running });
+  const sleepInhibitor = new SleepInhibitor({ state, tuning: () => autotune.running });
 
   const webDistDir = findWebDist();
   const updateAgentKeys = async (keys: Record<string, string>) => {
@@ -394,6 +400,7 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
       secrets = await store.loadSecrets();
       notifiers = makeNotifiers(next, secrets, (m) => state.log(m));
       startHeartbeat(next);
+      sleepInhibitor.tick();
       const nextMeterKey = JSON.stringify(next.machine.powerMeter ?? null);
       if (nextMeterKey !== prevMeterKey) {
         prevMeterKey = nextMeterKey;
@@ -449,10 +456,12 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
   const bound = await server.listen(portOverride);
   collectors.start();
   agents.start();
+  sleepInhibitor.tick();
 
   const wdTimer = setInterval(() => {
     watchdog.tick();
     alertChecker.tick();
+    sleepInhibitor.tick();
   }, 2_000);
   let lastRollup = 0;
   const sampleTimer = setInterval(() => {
@@ -512,6 +521,7 @@ async function cmdDashboard(store: Store, portOverride?: number): Promise<void> 
     clearInterval(sampleTimer);
     clearInterval(payoutTimer);
     if (hbTimer) clearInterval(hbTimer);
+    sleepInhibitor.stop();
     collectors.stop();
     agents.stop();
     await server.close();

@@ -3,6 +3,7 @@
  * with Ctrl+C and check it ran its clean-shutdown path. Skipped off Windows or when the helper
  * hasn't been built (`cargo build --release` in helper-win/).
  */
+import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -45,5 +46,25 @@ describe.skipIf(!helper)("windowsOps (real helper)", () => {
     const ops = windowsOps(helper!);
     const found = await ops.list([path.basename(process.execPath)]);
     expect(found.some((p) => p.pid === process.pid)).toBe(true);
+  });
+
+  it("holds keep-awake until stdin closes and exits cleanly with code 0", async () => {
+    const child = spawn(helper!, ["keep-awake"], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    const out = await new Promise<string>((resolve, reject) => {
+      let buf = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        buf += chunk;
+        if (buf.includes("\n")) resolve(buf.trim());
+      });
+      child.once("error", reject);
+      child.once("exit", (code) => reject(new Error(`exited early with code ${code}`)));
+    });
+    expect(out).toBe("ok");
+    const exitCode = await new Promise<number | null>((resolve) => {
+      child.once("exit", resolve);
+      child.stdin.end();
+    });
+    expect(exitCode).toBe(0);
   });
 });

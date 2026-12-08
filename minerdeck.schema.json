@@ -245,6 +245,15 @@
           ],
           "additionalProperties": false
         },
+        "preventSleep": {
+          "default": "mining",
+          "type": "string",
+          "enum": [
+            "mining",
+            "always",
+            "off"
+          ]
+        },
         "profiles": {
           "type": "object",
           "propertyNames": {
