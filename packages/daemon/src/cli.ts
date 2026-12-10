@@ -52,9 +52,10 @@ function flagValue(args: string[], flag: string): string | undefined {
 }
 
 function findWebDist(): string | undefined {
+  const baseDir = import.meta.dirname || path.dirname(process.execPath);
   const candidates = [
-    path.join(import.meta.dirname, "web"),
-    path.resolve(import.meta.dirname, "../../web/dist"),
+    path.join(baseDir, "web"),
+    path.resolve(baseDir, "../../web/dist"),
     path.join(path.dirname(process.execPath), "web"),
   ];
   return candidates.find((p) => existsSync(path.join(p, "index.html")));

@@ -14,6 +14,7 @@ import type { AddressInfo } from "node:net";
 import { hostname, networkInterfaces } from "node:os";
 import path from "node:path";
 import { ipInCidrs, isLoopbackIp, normalizeIp, safeEqual } from "./auth.js";
+import { isSea } from "./sea.js";
 import type { State } from "./state.js";
 
 const PAIR_CIDRS = [
@@ -62,13 +63,21 @@ export interface PairingDeps {
 }
 
 export function findReleaseDir(): string | undefined {
+  const baseDir = import.meta.dirname || path.dirname(process.execPath);
   const candidates = [
-    path.resolve(import.meta.dirname, "../../../release/minerdeck-win-x64"),
-    path.resolve(import.meta.dirname, "../../../../release/minerdeck-win-x64"),
     path.dirname(process.execPath),
-    import.meta.dirname,
+    path.resolve(baseDir, "../../../release/minerdeck-win-x64"),
+    path.resolve(baseDir, "../../../../release/minerdeck-win-x64"),
+    path.resolve(baseDir, "../../../release/minerdeck-linux-x64"),
+    path.resolve(baseDir, "../../../../release/minerdeck-linux-x64"),
+    baseDir,
   ];
-  return candidates.find((d) => existsSync(path.join(d, "minerdeck.cjs")));
+  return candidates.find(
+    (d) =>
+      existsSync(path.join(d, "minerdeck.exe")) ||
+      existsSync(path.join(d, "minerdeck")) ||
+      existsSync(path.join(d, "minerdeck.cjs")),
+  );
 }
 
 /** Return reachable IPv4 addresses for this host, preferring Tailscale (100.64/10) then LAN. */
@@ -202,20 +211,32 @@ export class PairingManager {
       throw new Error("rig name must be 1–64 characters: letters, digits, . _ - only");
     }
     const relDir = this.d.releaseDir ?? findReleaseDir();
-    if (!relDir || !existsSync(path.join(relDir, "minerdeck.cjs"))) {
-      throw new Error(
-        "agent bundle (minerdeck.cjs) not found — run `pnpm package:release` on this machine first",
-      );
+    const standaloneSelf = !this.d.releaseDir && isSea();
+    const files = new Map<string, PairFile>();
+    if (standaloneSelf) {
+      const selfName = process.platform === "win32" ? "minerdeck.exe" : "minerdeck";
+      const selfBuf = await readFile(process.execPath);
+      files.set(selfName, { buf: selfBuf, sha256: sha256Hex(selfBuf) });
+      const siblingDir = path.dirname(process.execPath);
+      for (const extra of ["minerdeck-ctrlc.exe", "minerdeck.cjs"]) {
+        const full = path.join(siblingDir, extra);
+        if (!existsSync(full)) continue;
+        const buf = await readFile(full);
+        files.set(extra, { buf, sha256: sha256Hex(buf) });
+      }
+    } else if (relDir) {
+      for (const fileName of ["minerdeck.exe", "minerdeck", "minerdeck.cjs", "minerdeck-ctrlc.exe"]) {
+        const full = path.join(relDir, fileName);
+        if (!existsSync(full)) continue;
+        const buf = await readFile(full);
+        files.set(fileName, { buf, sha256: sha256Hex(buf) });
+      }
+    }
+    if (!files.has("minerdeck.exe") && !files.has("minerdeck") && !files.has("minerdeck.cjs")) {
+      throw new Error("agent binary or bundle not found — run `pnpm package:release` on this machine first");
     }
 
     await this.cancel();
-    const files = new Map<string, PairFile>();
-    for (const fileName of ["minerdeck.cjs", "minerdeck-ctrlc.exe"]) {
-      const full = path.join(relDir, fileName);
-      if (!existsSync(full)) continue;
-      const buf = await readFile(full);
-      files.set(fileName, { buf, sha256: sha256Hex(buf) });
-    }
     this.files = files;
     this.token = generatePairingCode();
     this.badAttempts = 0;
@@ -266,20 +287,33 @@ export class PairingManager {
     const firstProf = Object.values(cfg.machine.profiles)[0];
     const poolUrl = firstProf?.pool.url ?? "stratum+ssl://prl.kryptex.network:8048";
     const rigName = this.name ?? "rig";
-    const cjsHash = this.files.get("minerdeck.cjs")?.sha256 ?? "";
+    const useExe = this.files.has("minerdeck.exe");
+    const mainFile = useExe ? "minerdeck.exe" : "minerdeck.cjs";
+    const mainHash = this.files.get(mainFile)?.sha256 ?? "";
     const exeHash = this.files.get("minerdeck-ctrlc.exe")?.sha256 ?? "";
+    const runInit = useExe
+      ? `$initJson = & (Join-Path $dir 'minerdeck.exe') agent --init --name ${psQuote(rigName)} --coin ${psQuote(cfg.coin)} --wallet ${psQuote(cfg.wallet)} --pool ${psQuote(cfg.pool.adapter)} --pool-url ${psQuote(poolUrl)} --miner $minerAdapter --exe $exePath --price-per-kwh ${String(cfg.electricity.pricePerKwh)}`
+      : `$initJson = & node (Join-Path $dir 'minerdeck.cjs') agent --init --name ${psQuote(rigName)} --coin ${psQuote(cfg.coin)} --wallet ${psQuote(cfg.wallet)} --pool ${psQuote(cfg.pool.adapter)} --pool-url ${psQuote(poolUrl)} --miner $minerAdapter --exe $exePath --price-per-kwh ${String(cfg.electricity.pricePerKwh)}`;
+    const batRun = useExe ? "minerdeck.exe agent" : "node minerdeck.cjs agent";
+    const finalStart = useExe
+      ? "& (Join-Path $dir 'minerdeck.exe') agent"
+      : "& node (Join-Path $dir 'minerdeck.cjs') agent";
     return [
       "$ErrorActionPreference = 'Stop'",
       `Write-Host '=== MinerDeck 1-Command Rig Pairing (${rigName}) ===' -ForegroundColor Cyan`,
-      "if (-not (Get-Command node -ErrorAction SilentlyContinue)) {",
-      "  throw 'Node.js is required on this machine (https://nodejs.org/). Install Node.js and re-run.'",
-      "}",
+      ...(useExe
+        ? []
+        : [
+            "if (-not (Get-Command node -ErrorAction SilentlyContinue)) {",
+            "  throw 'Node.js is required on this machine (https://nodejs.org/). Install Node.js and re-run.'",
+            "}",
+          ]),
       "$dir = Join-Path $env:USERPROFILE 'Mining\\minerdeck'",
       "New-Item -ItemType Directory -Force -Path $dir | Out-Null",
-      `Write-Host 'Downloading agent bundle from desktop...'`,
-      `Invoke-WebRequest -UseBasicParsing -Uri ${psQuote(`${baseUrl}/files/minerdeck.cjs`)} -OutFile (Join-Path $dir 'minerdeck.cjs')`,
-      `$cjs = Join-Path $dir 'minerdeck.cjs'`,
-      `if ((Get-FileHash $cjs -Algorithm SHA256).Hash -ne ${psQuote(cjsHash)}) { Remove-Item $cjs; throw 'minerdeck.cjs failed its SHA-256 check - re-run the pairing command' }`,
+      `Write-Host 'Downloading ${useExe ? "standalone agent binary" : "agent bundle"} from desktop...'`,
+      `Invoke-WebRequest -UseBasicParsing -Uri ${psQuote(`${baseUrl}/files/${mainFile}`)} -OutFile (Join-Path $dir ${psQuote(mainFile)})`,
+      `$mainBin = Join-Path $dir ${psQuote(mainFile)}`,
+      `if ((Get-FileHash $mainBin -Algorithm SHA256).Hash -ne ${psQuote(mainHash)}) { Remove-Item $mainBin; throw '${mainFile} failed its SHA-256 check - re-run the pairing command' }`,
       ...(exeHash
         ? [
             `try { Invoke-WebRequest -UseBasicParsing -Uri ${psQuote(`${baseUrl}/files/minerdeck-ctrlc.exe`)} -OutFile (Join-Path $dir 'minerdeck-ctrlc.exe') } catch {}`,
@@ -307,7 +341,7 @@ export class PairingManager {
       'Write-Host "Using $minerAdapter at $exePath" -ForegroundColor Green',
       "",
       "# Initialize config, self-signed TLS cert, and agentKey",
-      `$initJson = & node (Join-Path $dir 'minerdeck.cjs') agent --init --name ${psQuote(rigName)} --coin ${psQuote(cfg.coin)} --wallet ${psQuote(cfg.wallet)} --pool ${psQuote(cfg.pool.adapter)} --pool-url ${psQuote(poolUrl)} --miner $minerAdapter --exe $exePath --price-per-kwh ${String(cfg.electricity.pricePerKwh)}`,
+      runInit,
       "$info = $initJson | ConvertFrom-Json",
       'Write-Host "Agent certificate fingerprint: $($info.fingerprint256)" -ForegroundColor Cyan',
       "",
@@ -321,7 +355,7 @@ export class PairingManager {
       ")",
       'cd /d "%~dp0"',
       `title MinerDeck Agent (${rigName})`,
-      "node minerdeck.cjs agent",
+      batRun,
       "pause",
       "'@",
       "Set-Content -Path (Join-Path $dir 'start_agent.bat') -Value $bat -Encoding ASCII",
@@ -347,7 +381,7 @@ export class PairingManager {
       `Invoke-RestMethod -Method Post -Uri ${psQuote(`${baseUrl}/complete`)} -ContentType 'application/json' -Body $payload | Out-Null`,
       'Write-Host "Paired with desktop as https://${myHost}:8421! Starting agent..." -ForegroundColor Green',
       'Write-Host "Tip: Run $dir\\start_agent.bat anytime (or add it to Task Scheduler for login autostart)." -ForegroundColor Cyan',
-      "& node (Join-Path $dir 'minerdeck.cjs') agent",
+      finalStart,
       "",
     ].join("\r\n");
   }
@@ -357,17 +391,24 @@ export class PairingManager {
     const firstProf = Object.values(cfg.machine.profiles)[0];
     const poolUrl = firstProf?.pool.url ?? "stratum+ssl://prl.kryptex.network:8048";
     const rigName = this.name ?? "rig";
-    const cjsHash = this.files.get("minerdeck.cjs")?.sha256.toLowerCase() ?? "";
+    const useBin = this.files.has("minerdeck");
+    const mainFile = useBin ? "minerdeck" : "minerdeck.cjs";
+    const mainHash = this.files.get(mainFile)?.sha256.toLowerCase() ?? "";
     return [
       "#!/usr/bin/env sh",
       "set -eu",
       `printf '\\n=== MinerDeck 1-Command Rig Pairing (%s) ===\\n' ${shQuote(rigName)}`,
-      "command -v node >/dev/null 2>&1 || { echo 'Node.js is required (https://nodejs.org/).'; exit 1; }",
+      ...(useBin
+        ? []
+        : [
+            "command -v node >/dev/null 2>&1 || { echo 'Node.js is required (https://nodejs.org/).'; exit 1; }",
+          ]),
       'DIR="$HOME/minerdeck"',
       'mkdir -p "$DIR"',
-      `curl -fsSL ${shQuote(`${baseUrl}/files/minerdeck.cjs`)} -o "$DIR/minerdeck.cjs"`,
-      "ACTUAL=$(sha256sum \"$DIR/minerdeck.cjs\" | awk '{print tolower($1)}')",
-      `if [ "$ACTUAL" != ${shQuote(cjsHash)} ]; then rm -f "$DIR/minerdeck.cjs"; echo 'SHA-256 check failed'; exit 1; fi`,
+      `curl -fsSL ${shQuote(`${baseUrl}/files/${mainFile}`)} -o "$DIR/${mainFile}"`,
+      `ACTUAL=$(sha256sum "$DIR/${mainFile}" | awk '{print tolower($1)}')`,
+      `if [ "$ACTUAL" != ${shQuote(mainHash)} ]; then rm -f "$DIR/${mainFile}"; echo 'SHA-256 check failed'; exit 1; fi`,
+      ...(useBin ? ['chmod +x "$DIR/minerdeck"'] : []),
       "MINER='krig'",
       "EXE=$(command -v krig-miner 2>/dev/null || find \"$HOME\" -maxdepth 3 -name 'krig-miner' -type f 2>/dev/null | head -n1 || true)",
       'if [ -z "$EXE" ]; then',
@@ -379,14 +420,27 @@ export class PairingManager {
       "  read -r EXE </dev/tty",
       "  case \"$EXE\" in *bzminer*) MINER='bzminer';; *lolMiner*) MINER='lolminer';; *rigel*) MINER='rigel';; esac",
       "fi",
-      `INIT_JSON=$(node "$DIR/minerdeck.cjs" agent --init --name ${shQuote(rigName)} --coin ${shQuote(cfg.coin)} --wallet ${shQuote(cfg.wallet)} --pool ${shQuote(cfg.pool.adapter)} --pool-url ${shQuote(poolUrl)} --miner "$MINER" --exe "$EXE" --price-per-kwh ${String(cfg.electricity.pricePerKwh)})`,
+      useBin
+        ? `INIT_JSON=$("$DIR/minerdeck" agent --init --name ${shQuote(rigName)} --coin ${shQuote(cfg.coin)} --wallet ${shQuote(cfg.wallet)} --pool ${shQuote(cfg.pool.adapter)} --pool-url ${shQuote(poolUrl)} --miner "$MINER" --exe "$EXE" --price-per-kwh ${String(cfg.electricity.pricePerKwh)})`
+        : `INIT_JSON=$(node "$DIR/minerdeck.cjs" agent --init --name ${shQuote(rigName)} --coin ${shQuote(cfg.coin)} --wallet ${shQuote(cfg.wallet)} --pool ${shQuote(cfg.pool.adapter)} --pool-url ${shQuote(poolUrl)} --miner "$MINER" --exe "$EXE" --price-per-kwh ${String(cfg.electricity.pricePerKwh)})`,
       "MY_HOST=$(ip -4 addr show 2>/dev/null | awk '/inet 100\\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\\./ {sub(/\\/.*/,\"\",$2); print $2; exit}')",
       "if [ -z \"$MY_HOST\" ]; then MY_HOST=$(hostname -I 2>/dev/null | awk '{print $1}'); fi",
       'if [ -z "$MY_HOST" ]; then MY_HOST=$(hostname); fi',
-      'PAYLOAD=$(node -e "const d=JSON.parse(process.argv[1]); console.log(JSON.stringify({name:d.name,url:\'https://\'+process.argv[2]+\':8421\',certFingerprint:d.fingerprint256,agentKey:d.agentKey}))" "$INIT_JSON" "$MY_HOST")',
+      ...(useBin
+        ? [
+            'AG_NAME=$(printf "%s" "$INIT_JSON" | sed -n \'s/.*"name":"\\([^"]*\\)".*/\\1/p\')',
+            'AG_FP=$(printf "%s" "$INIT_JSON" | sed -n \'s/.*"fingerprint256":"\\([^"]*\\)".*/\\1/p\')',
+            'AG_KEY=$(printf "%s" "$INIT_JSON" | sed -n \'s/.*"agentKey":"\\([^"]*\\)".*/\\1/p\')',
+            'PAYLOAD=$(printf \'{"name":"%s","url":"https://%s:8421","certFingerprint":"%s","agentKey":"%s"}\' "$AG_NAME" "$MY_HOST" "$AG_FP" "$AG_KEY")',
+          ]
+        : [
+            'PAYLOAD=$(node -e "const d=JSON.parse(process.argv[1]); console.log(JSON.stringify({name:d.name,url:\'https://\'+process.argv[2]+\':8421\',certFingerprint:d.fingerprint256,agentKey:d.agentKey}))" "$INIT_JSON" "$MY_HOST")',
+          ]),
       `curl -fsSL -X POST -H 'Content-Type: application/json' -d "$PAYLOAD" ${shQuote(`${baseUrl}/complete`)} >/dev/null`,
-      "echo \"Paired as https://$MY_HOST:8421! Starting agent (tip: run 'node $DIR/minerdeck.cjs install-service --agent' for systemd autostart)...\"",
-      'exec node "$DIR/minerdeck.cjs" agent',
+      useBin
+        ? "echo \"Paired as https://$MY_HOST:8421! Starting agent (tip: run '$DIR/minerdeck install-service --agent' for systemd autostart)...\""
+        : "echo \"Paired as https://$MY_HOST:8421! Starting agent (tip: run 'node $DIR/minerdeck.cjs install-service --agent' for systemd autostart)...\"",
+      useBin ? 'exec "$DIR/minerdeck" agent' : 'exec node "$DIR/minerdeck.cjs" agent',
       "",
     ].join("\n");
   }
@@ -444,7 +498,13 @@ export class PairingManager {
       return;
     }
 
-    if (req.method === "GET" && (sub === "files/minerdeck.cjs" || sub === "files/minerdeck-ctrlc.exe")) {
+    if (
+      req.method === "GET" &&
+      (sub === "files/minerdeck.exe" ||
+        sub === "files/minerdeck" ||
+        sub === "files/minerdeck.cjs" ||
+        sub === "files/minerdeck-ctrlc.exe")
+    ) {
       const file = this.files.get(sub.slice("files/".length));
       if (!file) {
         sendText(res, 404, "file not found");

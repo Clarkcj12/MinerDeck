@@ -8,6 +8,7 @@ export * from "./watchdog.js";
 export * from "./alerts.js";
 export * from "./autotune.js";
 export * from "./service.js";
+export * from "./sea.js";
 export * from "./sleep-inhibit.js";
 export * from "./auth.js";
 export * from "./tls.js";
