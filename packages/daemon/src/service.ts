@@ -9,15 +9,18 @@ import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { homedir, platform, tmpdir } from "node:os";
 import path from "node:path";
 import { exec } from "./io.js";
+import { isSea } from "./sea.js";
 
 export interface ServiceOptions {
   mode: "dashboard" | "agent";
   port?: number;
   dataDir?: string;
-  /** Path to the CLI script (defaults to process.argv[1]). */
+  /** Path to the CLI script (defaults to process.argv[1] when not running as a standalone SEA binary). */
   scriptPath?: string;
-  /** Node executable path (defaults to process.execPath). */
+  /** Executable path (defaults to process.execPath). */
   nodePath?: string;
+  /** True when running as a standalone Node SEA executable (omits scriptPath from service args). */
+  isStandalone?: boolean;
   dryRun?: boolean;
   osPlatform?: NodeJS.Platform;
   runExec?: (cmd: string, args: string[]) => Promise<string>;
@@ -32,7 +35,7 @@ export interface ServiceResult {
 
 export function buildServiceArgs(opts: ServiceOptions): string[] {
   const args: string[] = [];
-  if (opts.scriptPath) args.push(opts.scriptPath);
+  if (!opts.isStandalone && opts.scriptPath) args.push(opts.scriptPath);
   if (opts.mode === "agent") args.push("agent");
   if (opts.dataDir) args.push("--data-dir", opts.dataDir);
   if (opts.port) args.push("--port", String(opts.port));
@@ -109,9 +112,15 @@ export function renderWindowsTaskXml(opts: ServiceOptions): string {
 export async function installService(opts: ServiceOptions): Promise<ServiceResult> {
   const plat = opts.osPlatform ?? platform();
   const run = opts.runExec ?? exec;
+  const standalone = opts.isStandalone ?? isSea();
   const node = opts.nodePath ?? process.execPath;
-  const script = opts.scriptPath ?? process.argv[1];
-  const fullOpts: ServiceOptions = { ...opts, nodePath: node, ...(script ? { scriptPath: script } : {}) };
+  const script = standalone ? undefined : (opts.scriptPath ?? process.argv[1]);
+  const fullOpts: ServiceOptions = {
+    ...opts,
+    isStandalone: standalone,
+    nodePath: node,
+    ...(script ? { scriptPath: script } : {}),
+  };
 
   if (plat === "win32") {
     const taskName = opts.mode === "agent" ? "MinerDeckAgent" : "MinerDeck";

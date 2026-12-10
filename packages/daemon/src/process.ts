@@ -40,10 +40,11 @@ async function resetNvidiaClocks(): Promise<void> {
 
 /** Locate minerdeck-ctrlc.exe: next to the executable (releases) or the dev build. */
 export function findHelper(): string | null {
+  const baseDir = import.meta.dirname || path.dirname(process.execPath);
   const candidates = [
     path.join(path.dirname(process.execPath), "minerdeck-ctrlc.exe"),
-    path.join(import.meta.dirname, "minerdeck-ctrlc.exe"),
-    path.resolve(import.meta.dirname, "../../../helper-win/target/release/minerdeck-ctrlc.exe"),
+    path.join(baseDir, "minerdeck-ctrlc.exe"),
+    path.resolve(baseDir, "../../../helper-win/target/release/minerdeck-ctrlc.exe"),
   ];
   return candidates.find((p) => existsSync(p)) ?? null;
 }

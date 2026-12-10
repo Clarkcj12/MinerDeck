@@ -39,6 +39,22 @@ jobs:
       - run: pnpm test
       - run: pnpm schema
       - run: pnpm package:release
+      - name: Smoke-test Windows standalone binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = "release/${{ matrix.artifact }}/minerdeck.exe"
+          if (-not (Test-Path $exe)) { throw "Expected standalone SEA binary at $exe" }
+          & $exe --help | Out-Null
+          $schema = & $exe schema | ConvertFrom-Json
+          if (-not $schema.properties.machine) { throw "Unexpected schema output from SEA binary" }
+      - name: Smoke-test Linux standalone binary
+        if: runner.os == 'Linux'
+        run: |
+          BIN="release/${{ matrix.artifact }}/minerdeck"
+          test -x "$BIN"
+          "$BIN" --help >/dev/null
+          "$BIN" schema | grep -q '"preventSleep"'
       - name: Archive Windows artifact
         if: runner.os == 'Windows'
         shell: pwsh

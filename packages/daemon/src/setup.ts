@@ -12,6 +12,7 @@ import type { AddressInfo } from "node:net";
 import { hostname } from "node:os";
 import path from "node:path";
 import { hostAllowed, isLoopbackIp, originAllowed, safeEqual } from "./auth.js";
+import { getEmbeddedWebAsset, normalizeAssetRelPath, type WebAssetReader } from "./sea.js";
 import type { Store } from "./store.js";
 
 const MIME: Record<string, string> = {
@@ -22,11 +23,14 @@ const MIME: Record<string, string> = {
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".ico": "image/x-icon",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
 };
 
 export interface SetupServerDeps {
   store: Store;
   webDistDir?: string;
+  /** Override embedded SEA web-asset lookup (defaults to node:sea assets). */
+  webAssetReader?: WebAssetReader;
   onConfigured?: (config: Config) => void;
 }
 
@@ -223,6 +227,20 @@ export class SetupServer {
           }
         }
       }
+    }
+    const readAsset = this.d.webAssetReader ?? getEmbeddedWebAsset;
+    const norm = normalizeAssetRelPath(pathname === "/" ? "index.html" : pathname);
+    const assetCandidates = norm && norm !== "index.html" ? [norm, "index.html"] : ["index.html"];
+    for (const rel of assetCandidates) {
+      const buf = readAsset(rel);
+      if (!buf) continue;
+      const ext = path.extname(rel).toLowerCase();
+      res.writeHead(200, {
+        "Content-Type": MIME[ext] ?? "application/octet-stream",
+        "Content-Length": String(buf.length),
+      });
+      res.end(buf);
+      return;
     }
     const html = Buffer.from(
       `<!doctype html><meta charset="utf-8"><title>MinerDeck Setup</title>

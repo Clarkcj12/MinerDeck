@@ -39,6 +39,7 @@ import type { CsvFormat, Ledger, PayoutRow, PeriodTotal, PoolAudit } from "./led
 import { renderMetrics } from "./metrics.js";
 import type { PairingManager } from "./pairing.js";
 import type { ProcessManager } from "./process.js";
+import { getEmbeddedWebAsset, normalizeAssetRelPath, type WebAssetReader } from "./sea.js";
 import { AGENT_PROTOCOL_VERSION, DAEMON_VERSION, type State } from "./state.js";
 import type { Secrets } from "./store.js";
 
@@ -53,9 +54,10 @@ const MIME: Record<string, string> = {
   ".png": "image/png",
   ".ico": "image/x-icon",
   ".woff2": "font/woff2",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
 };
 
-const COMPRESSIBLE_EXT = new Set([".html", ".js", ".css", ".json", ".svg"]);
+const COMPRESSIBLE_EXT = new Set([".html", ".js", ".css", ".json", ".svg", ".webmanifest"]);
 
 interface StaticCacheEntry {
   mtimeMs: number;
@@ -89,6 +91,8 @@ export interface DashboardServerDeps {
   sendTestNotification?: () => Promise<string>;
   powerCycle?: () => Promise<string>;
   webDistDir?: string;
+  /** Override embedded SEA web-asset lookup (defaults to node:sea assets). */
+  webAssetReader?: WebAssetReader;
 }
 
 function readJsonBody(req: IncomingMessage, maxBytes = 8192): Promise<unknown> {
@@ -820,6 +824,35 @@ export class DashboardServer {
     res.end(req.method === "HEAD" ? undefined : body);
   }
 
+  private writeStaticEntry(req: IncomingMessage, res: ServerResponse, entry: StaticCacheEntry): void {
+    const cacheControl = entry.immutable ? "public, max-age=31536000, immutable" : "no-cache";
+    const varyHdr = entry.gzip ? { Vary: "Accept-Encoding" } : {};
+    const inm = String(req.headers["if-none-match"] ?? "");
+    const etagMatches =
+      inm === "*" ||
+      inm
+        .split(",")
+        .map((s) => s.trim().replace(/^W\//i, ""))
+        .includes(entry.etag);
+    if (etagMatches) {
+      res.writeHead(304, { ETag: entry.etag, "Cache-Control": cacheControl, ...varyHdr });
+      res.end();
+      return;
+    }
+    const ae = String(req.headers["accept-encoding"] ?? "");
+    const useGzip = Boolean(entry.gzip && ae.includes("gzip"));
+    const body = useGzip ? entry.gzip! : entry.raw;
+    res.writeHead(200, {
+      "Content-Type": entry.contentType,
+      "Content-Length": String(body.length),
+      ETag: entry.etag,
+      "Cache-Control": cacheControl,
+      ...varyHdr,
+      ...(useGzip ? { "Content-Encoding": "gzip" } : {}),
+    });
+    res.end(body);
+  }
+
   private async serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
     if (this.d.webDistDir) {
       const root = path.resolve(this.d.webDistDir);
@@ -848,38 +881,41 @@ export class DashboardServer {
               };
               this.staticCache.set(target, entry);
             }
-            const cacheControl = entry.immutable ? "public, max-age=31536000, immutable" : "no-cache";
-            const varyHdr = entry.gzip ? { Vary: "Accept-Encoding" } : {};
-            const inm = String(req.headers["if-none-match"] ?? "");
-            const etagMatches =
-              inm === "*" ||
-              inm
-                .split(",")
-                .map((s) => s.trim().replace(/^W\//i, ""))
-                .includes(entry.etag);
-            if (etagMatches) {
-              res.writeHead(304, { ETag: entry.etag, "Cache-Control": cacheControl, ...varyHdr });
-              res.end();
-              return;
-            }
-            const ae = String(req.headers["accept-encoding"] ?? "");
-            const useGzip = Boolean(entry.gzip && ae.includes("gzip"));
-            const body = useGzip ? entry.gzip! : entry.raw;
-            res.writeHead(200, {
-              "Content-Type": entry.contentType,
-              "Content-Length": String(body.length),
-              ETag: entry.etag,
-              "Cache-Control": cacheControl,
-              ...varyHdr,
-              ...(useGzip ? { "Content-Encoding": "gzip" } : {}),
-            });
-            res.end(body);
+            this.writeStaticEntry(req, res, entry);
             return;
           } catch {
             /* try fallback */
           }
         }
       }
+    }
+
+    // Embedded SEA web UI assets (served from memory when running as a standalone binary)
+    const readAsset = this.d.webAssetReader ?? getEmbeddedWebAsset;
+    const norm = normalizeAssetRelPath(pathname === "/" ? "index.html" : pathname);
+    const assetCandidates = norm && norm !== "index.html" ? [norm, "index.html"] : ["index.html"];
+    for (const rel of assetCandidates) {
+      const cacheKey = `sea:${rel}`;
+      let entry = this.staticCache.get(cacheKey);
+      if (!entry) {
+        const raw = readAsset(rel);
+        if (!raw) continue;
+        const ext = path.extname(rel).toLowerCase();
+        const etag = `"${createHash("sha1").update(raw).digest("hex").slice(0, 16)}"`;
+        const immutable = rel.startsWith("assets/");
+        const gzip = COMPRESSIBLE_EXT.has(ext) && raw.length >= 1024 ? gzipSync(raw) : undefined;
+        entry = {
+          mtimeMs: 0,
+          raw,
+          ...(gzip ? { gzip } : {}),
+          etag,
+          contentType: MIME[ext] ?? "application/octet-stream",
+          immutable,
+        };
+        this.staticCache.set(cacheKey, entry);
+      }
+      this.writeStaticEntry(req, res, entry);
+      return;
     }
     // Minimal built-in status page when packages/web isn't built yet
     const html = Buffer.from(

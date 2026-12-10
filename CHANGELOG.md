@@ -33,6 +33,7 @@ include upgrade steps (for example config migrations).
 - Extended GPU health alerts: VRAM/memory junction temperature (`maxMemTempC`), stalled-fan detector (`minFanPct`), high rejected share rate (`maxRejectedPct`), efficiency (H/W) degradation (`efficiencyDropPct`), and optional dead-man switch heartbeat (`config.heartbeat`).
 - Rig groups (`machine.group`, `agents[].group`) with group-scoped fleet controls, versioned agent protocol (`protocolVersion: 1`) with version/uptime/poll-latency/clock-skew diagnostics, interactive **What-If Profitability Simulator & Hardware ROI** panel, **Per-Rig Drill-Down** drawer, installable PWA manifest, in-UI JSON config diff preview, and an adapter conformance test kit.
 - OS idle-sleep prevention (`machine.preventSleep`: `"mining"` | `"always"` | `"off"`, default `"mining"`) for both dashboard and remote agent modes: `minerdeck-ctrlc keep-awake` (`SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`, with PowerShell fallback) on Windows, `systemd-inhibit` on Linux, and `caffeinate` on macOS — keeps the system awake while allowing the display to turn off, and releases automatically on stop/pause or process exit.
+- Standalone Single Executable Application (SEA) release packaging via Node.js 26 `node --build-sea`: emits self-contained `minerdeck.exe` (Windows, with `minerdeck-ctrlc.exe` side-by-side) and `minerdeck` (Linux) binaries with the React web UI embedded inside via `node:sea` — zero Node.js installation required for dashboards, agents, service installation, or 1-command rig pairing.
 
 ### Changed
 
